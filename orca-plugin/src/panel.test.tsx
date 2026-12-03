@@ -1,16 +1,52 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { DshBridgeStatus } from './protocol'
+import type { DshBridgeStatus, DshSavePrefsInput } from './protocol'
 
 const sampleStatus: DshBridgeStatus = {
   dshHomeExists: true,
   activeProfile: 'desktop',
   agentPreset: 'ptc',
-  defaultModel: 'cpa / hy4-flash-free',
+  defaultModel: 'cpa / kimi-k3',
   permissionPreset: 'danger-full-access',
   bundles: ['@deepseek-ai/dsh-base', 'dsh-auto-memory'],
   installedPlugins: [{ name: 'dsh-auto-memory', version: '1.12.0' }],
-  providers: [{ id: 'cpa', modelCount: 35, baseHost: '127.0.0.1:8317' }],
+  providers: [{ id: 'cpa', modelCount: 2, baseHost: '127.0.0.1:8317' }],
+  providerCatalog: [
+    {
+      id: 'cpa',
+      label: 'CPA',
+      kind: 'custom',
+      baseHost: '127.0.0.1:8317',
+      models: [
+        { id: 'kimi-k3', name: 'kimi-k3', efforts: ['low', 'high', 'max'] },
+        { id: 'hy4-flash-free', name: 'hy4-flash-free', efforts: ['high'] }
+      ]
+    },
+    {
+      id: 'deepseek-account',
+      label: 'DeepSeek 内置账号',
+      kind: 'builtin-account',
+      baseHost: 'DeepSeek Account',
+      models: [
+        {
+          id: 'deepseek-flash',
+          name: 'DeepSeek-V4.1-Flash',
+          efforts: ['off', 'low', 'high', 'max'],
+          defaultEffort: 'high'
+        },
+        {
+          id: 'deepseek-v4-pro',
+          name: 'DeepSeek-V4-Pro',
+          efforts: ['off', 'low', 'high', 'max'],
+          defaultEffort: 'high'
+        }
+      ]
+    }
+  ],
+  prefs: {
+    visibleProviders: null,
+    defaultSelection: null
+  },
   launcher: {
     configured: true,
     exists: true,
@@ -22,12 +58,32 @@ const sampleStatus: DshBridgeStatus = {
   checkedAt: 1700000000000
 }
 
-test('renders DSH profile, plugins, and triggers launch + smoke test', async () => {
+test('renders 2-level provider selector, saves prefs, and triggers launch + smoke test', async () => {
   let launches = 0
+  const savedCalls: DshSavePrefsInput[] = []
+  let currentStatus: DshBridgeStatus = structuredClone(sampleStatus)
+
   const host = mockHost({
     requests: {
-      'dsh.status': () => sampleStatus,
-      'dsh.refresh': () => sampleStatus,
+      'dsh.status': () => currentStatus,
+      'dsh.refresh': () => currentStatus,
+      'dsh.savePrefs': (input: DshSavePrefsInput) => {
+        savedCalls.push(input)
+        currentStatus = {
+          ...currentStatus,
+          prefs: {
+            visibleProviders:
+              'visibleProviders' in input
+                ? (input.visibleProviders ?? null)
+                : currentStatus.prefs.visibleProviders,
+            defaultSelection:
+              'defaultSelection' in input
+                ? (input.defaultSelection ?? null)
+                : currentStatus.prefs.defaultSelection
+          }
+        }
+        return currentStatus
+      },
       'dsh.smokeTest': () => ({
         ok: true,
         checkedAt: 1700000001000,
@@ -44,6 +100,27 @@ test('renders DSH profile, plugins, and triggers launch + smoke test', async () 
 
   const view = await mount(panel, { host })
   assert.equal(view.find({ role: 'status' })?.text, 'Ready')
+  assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'cpa')
+  assert.equal(view.valueOf({ label: '模型 (Model)' }), 'kimi-k3')
+
+  await view.select({ label: '供应商 (Provider)' }, 'deepseek-account')
+  assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'deepseek-account')
+  assert.equal(view.valueOf({ label: '模型 (Model)' }), 'deepseek-flash')
+  assert.equal(view.valueOf({ label: '推理强度 (Reasoning Effort)' }), 'high')
+
+  await view.select({ label: '模型 (Model)' }, 'deepseek-v4-pro')
+  await view.select({ label: '推理强度 (Reasoning Effort)' }, 'max')
+  await view.press({ text: '设为默认模型' })
+  assert.deepEqual(savedCalls.at(-1), {
+    defaultSelection: {
+      provider: 'deepseek-account',
+      model: 'deepseek-v4-pro',
+      reasoningEffort: 'max'
+    }
+  })
+
+  await view.press({ text: '仅原生显示此供应商' })
+  assert.deepEqual(savedCalls.at(-1), { visibleProviders: ['deepseek-account'] })
 
   await view.press({ text: 'Launch DSH Chat' })
   assert.equal(launches, 1)

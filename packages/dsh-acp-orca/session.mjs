@@ -104,9 +104,17 @@ export class OrcaAcpSession {
     return this.#modelControl.options(signal);
   }
 
-  setConfig(configId, value, signal) {
+  async setConfig(configId, value, signal) {
     this.#assertActive();
-    return this.#modelControl.set(configId, value, signal);
+    const configOptions = await this.#modelControl.set(configId, value, signal);
+    if (this.#closing === undefined) {
+      this.#enqueueUpdate({
+        sessionId: this.agent.session.id,
+        update: { sessionUpdate: 'config_option_update', configOptions },
+      });
+      await this.drainUpdates();
+    }
+    return configOptions;
   }
 
   topologyChanged() {

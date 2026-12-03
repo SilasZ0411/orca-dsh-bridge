@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { turnEndToStopReason } from '../packages/dsh-acp-orca/content.mjs';
 import { AcpMcpConfigError, mountAcpMcpServers } from '../packages/dsh-acp-orca/mcp.mjs';
-import { OrcaAcpModelControl } from '../packages/dsh-acp-orca/model-control.mjs';
+import { AcpModelConfigError, OrcaAcpModelControl } from '../packages/dsh-acp-orca/model-control.mjs';
 import {
   assistantUpdates,
   classifyToolKind,
@@ -99,27 +100,53 @@ async function testAssistantStreamingDedup() {
 }
 
 async function testModelAndModeControl() {
-  let activeSelection = { provider: 'demo', model: 'fast', reasoningEffort: 'low' };
+  let activeSelection = { provider: 'cpa', model: 'kimi-k3' };
   let activePreset = 'workspace-write';
 
   const ctx = {
     logger: { warn: () => {} },
     llm: {
-      listProviders: () => [{ id: 'demo', name: 'Demo Provider' }],
-      listModels: async () => [
-        { id: 'fast', name: 'Fast Model' },
-        { id: 'smart', name: 'Smart Model' },
+      listProviders: () => [
+        { id: 'deepseek-official', name: 'DeepSeek API' },
+        { id: 'deepseek-account', name: 'DeepSeek Account' },
+        { id: 'cpa', name: 'CPA' },
       ],
+      listModels: async (providerId) => {
+        if (providerId === 'cpa') {
+          return [
+            { id: 'kimi-k3', name: 'kimi-k3' },
+            { id: 'qwen4-max', name: 'qwen4-max' },
+          ];
+        }
+        return [
+          { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' },
+          { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' },
+        ];
+      },
       resolveCallConfig: async (sel) => ({ ...sel }),
-      resolveModelInfo: async () => ({
-        reasoning: {
-          defaultEffort: 'low',
-          efforts: [
-            { id: 'low', name: 'Low' },
-            { id: 'high', name: 'High' },
-          ],
-        },
-      }),
+      resolveModelInfo: async (providerId, modelId) => {
+        if (providerId === 'cpa' && modelId === 'qwen4-max') {
+          return {
+            reasoning: {
+              defaultEffort: undefined,
+              efforts: [
+                { id: 'low', name: 'Low' },
+                { id: 'high', name: 'High' },
+                { id: 'xhigh', name: 'Extra high' },
+              ],
+            },
+          };
+        }
+        return {
+          reasoning: {
+            defaultEffort: 'low',
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'high', name: 'High' },
+            ],
+          },
+        };
+      },
     },
     get: (service) => {
       if (service === 'permissionPresets') {
@@ -148,19 +175,116 @@ async function testModelAndModeControl() {
     },
   };
 
-  const ctrl = new OrcaAcpModelControl(ctx, {}, modelHandle, (v) => v);
-  const initial = await ctrl.options();
-  assert.equal(initial.find((o) => o.category === 'mode')?.currentValue, 'smart_approve');
+  const prevPrefsPath = process.env.ORCA_DSH_PREFS_PATH;
+  const prevProviders = process.env.ORCA_DSH_PROVIDERS;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-dsh-unit-'));
+  process.env.ORCA_DSH_PREFS_PATH = join(tmpDir, 'nonexistent-prefs.json');
+  delete process.env.ORCA_DSH_PROVIDERS;
 
-  const afterMode = await ctrl.set('mode', 'auto');
-  assert.equal(afterMode.find((o) => o.category === 'mode')?.currentValue, 'auto');
-  assert.equal(activePreset, 'danger-full-access');
+  try {
+    const ctrl = new OrcaAcpModelControl(ctx, {}, modelHandle, (v) => v);
+    const initial = await ctrl.options();
+    assert.equal(initial.find((o) => o.category === 'mode')?.currentValue, 'smart_approve');
 
-  const afterModel = await ctrl.set('model', JSON.stringify(['demo', 'smart']));
-  assert.equal(afterModel.find((o) => o.category === 'model')?.currentValue, JSON.stringify(['demo', 'smart']));
+    const modelOpt = initial.find((o) => o.category === 'model');
+    assert.deepEqual(
+      modelOpt?.options.map((g) => g.group),
+      ['cpa', 'deepseek-account', 'deepseek-official'],
+    );
+    assert.equal(modelOpt?.options[0]?.options[0]?.name, '[CPA] kimi-k3');
+    assert.equal(modelOpt?.options[1]?.options[0]?.name, '[DeepSeek 账号] DeepSeek-V4.1-Flash');
+    assert.equal(modelOpt?.options[2]?.options[0]?.name, '[DeepSeek API] DeepSeek-V4.1-Flash');
 
-  const afterEffort = await ctrl.set('reasoning_effort', 'high');
-  assert.equal(afterEffort.find((o) => o.category === 'thought_level')?.currentValue, 'high');
+    const afterMode = await ctrl.set('mode', 'auto');
+    assert.equal(afterMode.find((o) => o.category === 'mode')?.currentValue, 'auto');
+    assert.equal(activePreset, 'danger-full-access');
+
+    // Switching to model without defaultEffort must NOT emit empty string option or currentValue.
+    const afterModel = await ctrl.set('model', JSON.stringify(['cpa', 'qwen4-max']));
+    assert.equal(afterModel.find((o) => o.category === 'model')?.currentValue, JSON.stringify(['cpa', 'qwen4-max']));
+    const qwenEffortOpt = afterModel.find((o) => o.category === 'thought_level');
+    assert.equal(qwenEffortOpt?.currentValue, 'high');
+    assert.ok(qwenEffortOpt?.options.every((o) => o.value.length > 0));
+    await assert.rejects(() => ctrl.set('reasoning_effort', ''), AcpModelConfigError);
+
+    const afterEffort = await ctrl.set('reasoning_effort', 'xhigh');
+    assert.equal(afterEffort.find((o) => o.category === 'thought_level')?.currentValue, 'xhigh');
+  } finally {
+    if (prevPrefsPath === undefined) delete process.env.ORCA_DSH_PREFS_PATH;
+    else process.env.ORCA_DSH_PREFS_PATH = prevPrefsPath;
+    if (prevProviders === undefined) delete process.env.ORCA_DSH_PROVIDERS;
+    else process.env.ORCA_DSH_PROVIDERS = prevProviders;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testProviderVisibilityFilterAndCrossProviderSwitch() {
+  let activeSelection = { provider: 'cpa', model: 'kimi-k3' };
+  const ctx = {
+    logger: { warn: () => {} },
+    llm: {
+      listProviders: () => [
+        { id: 'cpa', name: 'CPA' },
+        { id: 'deepseek-account', name: 'DeepSeek Account' },
+        { id: 'deepseek-official', name: 'DeepSeek API' },
+      ],
+      listModels: async (providerId) =>
+        providerId === 'cpa'
+          ? [{ id: 'kimi-k3', name: 'kimi-k3' }]
+          : [{ id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }],
+      resolveCallConfig: async (sel) => ({ ...sel }),
+      resolveModelInfo: async () => ({
+        reasoning: {
+          defaultEffort: 'high',
+          efforts: [
+            { id: 'low', name: 'Low' },
+            { id: 'high', name: 'High' },
+          ],
+        },
+      }),
+    },
+    get: () => undefined,
+  };
+  const modelHandle = {
+    current: () => activeSelection,
+    select: (next) => {
+      activeSelection = next;
+    },
+  };
+
+  const prevPrefsPath = process.env.ORCA_DSH_PREFS_PATH;
+  const prevProviders = process.env.ORCA_DSH_PROVIDERS;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-dsh-prefs-'));
+  const prefsFile = join(tmpDir, 'orca-bridge-prefs.json');
+  writeFileSync(
+    prefsFile,
+    JSON.stringify({ version: 1, visibleProviders: ['cpa'], defaultSelection: null }),
+    'utf8',
+  );
+  process.env.ORCA_DSH_PREFS_PATH = prefsFile;
+  delete process.env.ORCA_DSH_PROVIDERS;
+
+  try {
+    const ctrl = new OrcaAcpModelControl(ctx, {}, modelHandle, (v) => v);
+    const filtered = await ctrl.options();
+    const groups = filtered.find((o) => o.category === 'model')?.options ?? [];
+    assert.deepEqual(
+      groups.map((g) => g.group),
+      ['cpa'],
+    );
+
+    // Restoring or selecting a model from a hidden provider must still succeed and keep currentValue visible.
+    const switched = await ctrl.set('model', JSON.stringify(['deepseek-account', 'deepseek-v4-pro']));
+    const switchedOpt = switched.find((o) => o.category === 'model');
+    assert.equal(switchedOpt?.currentValue, JSON.stringify(['deepseek-account', 'deepseek-v4-pro']));
+    assert.equal(switchedOpt?.options.some((g) => g.group === 'deepseek-account'), true);
+  } finally {
+    if (prevPrefsPath === undefined) delete process.env.ORCA_DSH_PREFS_PATH;
+    else process.env.ORCA_DSH_PREFS_PATH = prevPrefsPath;
+    if (prevProviders === undefined) delete process.env.ORCA_DSH_PROVIDERS;
+    else process.env.ORCA_DSH_PROVIDERS = prevProviders;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 async function testMcpValidationAndStopReason() {
@@ -191,7 +315,8 @@ const tests = [
   ['launcher --version', testLauncherVersion],
   ['tool classification and ACP updates', testToolClassificationAndUpdates],
   ['assistant streaming deduplication', testAssistantStreamingDedup],
-  ['model, reasoning_effort, and permission mode control', testModelAndModeControl],
+  ['model, reasoning_effort, provider prefixes, and permission mode control', testModelAndModeControl],
+  ['provider visibility filter and cross-provider model switch', testProviderVisibilityFilterAndCrossProviderSwitch],
   ['MCP validation and stopReason mapping', testMcpValidationAndStopReason],
   ['Orca companion plugin manifest JSON', testManifestJsonIntegrity],
 ];

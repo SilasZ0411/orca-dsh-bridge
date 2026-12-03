@@ -1,7 +1,8 @@
+import { readBridgePrefs, resolveVisibleProviderFilter } from './prefs.mjs';
+
 const MODEL_CONFIG_ID = 'model';
 const REASONING_CONFIG_ID = 'reasoning_effort';
 const MODE_CONFIG_ID = 'mode';
-const PROVIDER_DEFAULT_REASONING_VALUE = '';
 
 const ACP_MODES = [
   { value: 'approve', name: 'Ask / Read-Only', description: 'Prompt before running modifying tools' },
@@ -38,6 +39,55 @@ export class AcpModelConfigError extends Error {
 
 function modelValue(provider, model) {
   return JSON.stringify([provider, model]);
+}
+
+function parseModelSelection(value) {
+  try {
+    const parsed = JSON.parse(value);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string' &&
+      parsed[0].trim().length > 0 &&
+      parsed[1].trim().length > 0
+    ) {
+      return { provider: parsed[0].trim(), model: parsed[1].trim() };
+    }
+  } catch {
+    // Fall back to slash-delimited format below.
+  }
+  const slash = value.indexOf('/');
+  if (slash > 0 && slash < value.length - 1) {
+    return { provider: value.slice(0, slash), model: value.slice(slash + 1) };
+  }
+  return undefined;
+}
+
+function providerBadge(providerId, providerName) {
+  switch (providerId) {
+    case 'cpa':
+      return 'CPA';
+    case 'deepseek-account':
+      return 'DeepSeek 账号';
+    case 'deepseek-official':
+      return 'DeepSeek API';
+    default:
+      return providerName?.trim() || providerId;
+  }
+}
+
+function formatModelDisplayName(providerId, providerName, modelName) {
+  const badge = providerBadge(providerId, providerName);
+  return modelName.startsWith(`[${badge}] `) ? modelName : `[${badge}] ${modelName}`;
+}
+
+function providerSortRank(providerId, activeProviderId) {
+  if (providerId === activeProviderId) return 0;
+  if (providerId === 'cpa') return 1;
+  if (providerId === 'deepseek-account') return 2;
+  if (providerId === 'deepseek-official') return 3;
+  return 4;
 }
 
 export class OrcaAcpModelControl {
@@ -92,26 +142,20 @@ export class OrcaAcpModelControl {
 
       if (configId === MODEL_CONFIG_ID) {
         const state = await this.#state(signal);
-        let selected = state.choices.get(value);
-        if (!selected) {
-          // Also accept plain "provider/model" if a client passes it directly.
-          const slash = value.indexOf('/');
-          if (slash > 0 && slash < value.length - 1) {
-            selected = { provider: value.slice(0, slash), model: value.slice(slash + 1) };
-          }
-        }
+        let selected = state.choices.get(value) ?? parseModelSelection(value);
         if (!selected) {
           throw new AcpModelConfigError(`unknown model option: ${value}`);
         }
         await this.#resolveSelection(selected, signal);
         this.model.select(selected);
       } else if (configId === REASONING_CONFIG_ID) {
+        if (!value || value.trim().length === 0) {
+          throw new AcpModelConfigError(`unknown reasoning effort for ${current.provider}/${current.model}: ${value}`);
+        }
         const info = await this.ctx.llm.resolveModelInfo(current.provider, current.model, signal);
-        const providerDefault =
-          value === PROVIDER_DEFAULT_REASONING_VALUE && info.reasoning?.defaultEffort === undefined;
         if (
           info.reasoning === undefined ||
-          (!providerDefault && !info.reasoning.efforts.some((e) => String(e.id) === value))
+          !info.reasoning.efforts.some((e) => String(e.id) === value)
         ) {
           throw new AcpModelConfigError(`unknown reasoning effort for ${current.provider}/${current.model}: ${value}`);
         }
@@ -120,7 +164,7 @@ export class OrcaAcpModelControl {
             {
               provider: current.provider,
               model: current.model,
-              ...(providerDefault ? {} : { reasoningEffort: this.ReasoningEffortId(value) }),
+              reasoningEffort: this.ReasoningEffortId(value),
             },
             signal,
           ),
@@ -180,21 +224,31 @@ export class OrcaAcpModelControl {
       routeAvailable = false;
     }
 
+    const prefs = readBridgePrefs();
+    const allowedProviders = resolveVisibleProviderFilter(prefs);
+    const listedProviders = this.ctx.llm.listProviders();
+
     const choices = new Map();
+    const visibleValues = new Set();
     const groups = await Promise.all(
-      this.ctx.llm.listProviders().map(async (provider) => {
+      listedProviders.map(async (provider) => {
         try {
           const models = await this.ctx.llm.listModels(provider.id);
-          const entries = models.map((model) => {
+          const visible = !allowedProviders || allowedProviders.has(provider.id);
+          const entries = [];
+          for (const model of models) {
             const value = modelValue(provider.id, model.id);
             const selection = { provider: provider.id, model: model.id };
             choices.set(value, selection);
-            return {
-              value,
-              name: model.name,
-              ...(model.description === undefined ? {} : { description: model.description }),
-            };
-          });
+            if (visible) {
+              visibleValues.add(value);
+              entries.push({
+                value,
+                name: formatModelDisplayName(provider.id, provider.name, model.name),
+                ...(model.description === undefined ? {} : { description: model.description }),
+              });
+            }
+          }
           return { group: provider.id, name: provider.name, options: entries };
         } catch {
           return { group: provider.id, name: provider.name, options: [] };
@@ -205,13 +259,30 @@ export class OrcaAcpModelControl {
     const currentValue = modelValue(resolved.provider, resolved.model);
     if (!choices.has(currentValue)) {
       choices.set(currentValue, { provider: resolved.provider, model: resolved.model });
+    }
+    if (!visibleValues.has(currentValue)) {
       let group = groups.find((item) => item.group === resolved.provider);
       if (!group) {
-        group = { group: resolved.provider, name: resolved.provider, options: [] };
+        const providerMeta = listedProviders.find((item) => item.id === resolved.provider);
+        group = { group: resolved.provider, name: providerMeta?.name ?? resolved.provider, options: [] };
         groups.push(group);
       }
-      group.options.unshift({ value: currentValue, name: resolved.model });
+      group.options.unshift({
+        value: currentValue,
+        name: formatModelDisplayName(resolved.provider, group.name, resolved.model),
+      });
+      visibleValues.add(currentValue);
     }
+
+    const sortedGroups = groups
+      .map((group, index) => ({ group, index }))
+      .filter(({ group }) => group.options.length > 0)
+      .sort(
+        (left, right) =>
+          providerSortRank(left.group.group, resolved.provider) -
+            providerSortRank(right.group.group, resolved.provider) || left.index - right.index,
+      )
+      .map(({ group }) => group);
 
     const options = [
       {
@@ -220,7 +291,7 @@ export class OrcaAcpModelControl {
         category: 'model',
         type: 'select',
         currentValue,
-        options: groups.filter((group) => group.options.length > 0),
+        options: sortedGroups,
       },
     ];
 
@@ -229,26 +300,37 @@ export class OrcaAcpModelControl {
       : undefined;
 
     if (info?.reasoning !== undefined) {
-      options.push({
-        id: REASONING_CONFIG_ID,
-        name: 'Reasoning effort',
-        category: 'thought_level',
-        type: 'select',
-        currentValue:
-          resolved.reasoningEffort === undefined
-            ? PROVIDER_DEFAULT_REASONING_VALUE
-            : String(resolved.reasoningEffort),
-        options: [
-          ...(info.reasoning.defaultEffort === undefined
-            ? [{ value: PROVIDER_DEFAULT_REASONING_VALUE, name: 'Provider default' }]
-            : []),
-          ...info.reasoning.efforts.map((effort) => ({
-            value: String(effort.id),
-            name: effort.name,
-            ...(effort.description === undefined ? {} : { description: effort.description }),
-          })),
-        ],
-      });
+      const effortOptions = info.reasoning.efforts
+        .filter((effort) => String(effort.id).trim().length > 0)
+        .map((effort) => ({
+          value: String(effort.id),
+          name: effort.name,
+          ...(effort.description === undefined ? {} : { description: effort.description }),
+        }));
+
+      if (effortOptions.length > 0) {
+        const resolvedEffort =
+          resolved.reasoningEffort === undefined ? undefined : String(resolved.reasoningEffort);
+        const defaultEffort =
+          info.reasoning.defaultEffort === undefined ? undefined : String(info.reasoning.defaultEffort);
+        const currentEffort =
+          resolvedEffort !== undefined && effortOptions.some((o) => o.value === resolvedEffort)
+            ? resolvedEffort
+            : defaultEffort !== undefined && effortOptions.some((o) => o.value === defaultEffort)
+              ? defaultEffort
+              : (effortOptions.find((o) => o.value === 'high')?.value ??
+                effortOptions.find((o) => o.value === 'medium')?.value ??
+                effortOptions[0].value);
+
+        options.push({
+          id: REASONING_CONFIG_ID,
+          name: 'Reasoning effort',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: currentEffort,
+          options: effortOptions,
+        });
+      }
     }
 
     options.push(this.#modeOption());

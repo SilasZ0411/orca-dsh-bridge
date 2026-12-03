@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { watch } from 'node:fs';
 import { realpath, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
@@ -7,6 +8,7 @@ import { supportsAcpImagePrompts } from './content.mjs';
 import { loadDshDeps } from './dsh-deps.mjs';
 import { AcpMcpConfigError } from './mcp.mjs';
 import { AcpModelConfigError } from './model-control.mjs';
+import { readBridgePrefs, resolveBridgePrefsPath } from './prefs.mjs';
 import { OrcaAcpSession } from './session.mjs';
 
 const ACP_STDOUT_SYMBOL = Symbol.for('orca.dsh.acp.stdout');
@@ -55,6 +57,36 @@ async function resolveDefaultRouteForInit(ctx) {
     // Ignore catalog probe error during initialize
   }
   return {};
+}
+
+async function resolvePreferredSelection(ctx, deps, signal) {
+  const preferred = readBridgePrefs().defaultSelection;
+  if (preferred) {
+    try {
+      const candidate = {
+        provider: preferred.provider,
+        model: preferred.model,
+        ...(preferred.reasoningEffort
+          ? { reasoningEffort: deps.dshLlm.ReasoningEffortId(preferred.reasoningEffort) }
+          : {}),
+      };
+      const resolved = await ctx.llm.resolveCallConfig(candidate, signal);
+      return {
+        provider: resolved.provider,
+        model: resolved.model,
+        ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
+      };
+    } catch (error) {
+      ctx.logger.warn(
+        `orca-acp: ignoring invalid saved defaultSelection (${preferred.provider}/${preferred.model}): ${String(error)}`,
+      );
+    }
+  }
+  const agentOpts = resolveAgentOptions(ctx);
+  if (agentOpts.provider && agentOpts.model) {
+    return agentOpts;
+  }
+  return resolveDefaultRouteForInit(ctx);
 }
 
 function validateWorkspaceParams(params, RequestError) {
@@ -286,7 +318,7 @@ export function apply(ctx) {
 
   const implementation = {
     async initialize() {
-      const route = await resolveDefaultRouteForInit(ctx);
+      const route = await resolvePreferredSelection(ctx, deps);
       imagePromptEnabled = await supportsAcpImagePrompts(ctx, route.provider, route.model);
       return {
         protocolVersion: PROTOCOL_VERSION,
@@ -310,10 +342,7 @@ export function apply(ctx) {
       validateWorkspaceParams(params, RequestError);
       const sessionId = brandString(randomUUID());
 
-      let agentOptions = resolveAgentOptions(ctx);
-      if (!agentOptions.provider || !agentOptions.model) {
-        agentOptions = await resolveDefaultRouteForInit(ctx);
-      }
+      const agentOptions = await resolvePreferredSelection(ctx, deps, signal);
 
       let record;
       try {
@@ -503,10 +532,49 @@ export function apply(ctx) {
   const connection = app.connect(stream);
   const conn = connection.client;
 
+  const prefsPath = resolveBridgePrefsPath();
+  const prefsDir = dirname(prefsPath);
+  const prefsFile = basename(prefsPath);
+  let prefsWatcher;
+  let prefsDebounceTimer;
+  try {
+    prefsWatcher = watch(prefsDir, { persistent: false }, (_eventType, filename) => {
+      if (closed) return;
+      if (filename !== null && filename !== undefined && String(filename) !== prefsFile) return;
+      if (prefsDebounceTimer !== undefined) clearTimeout(prefsDebounceTimer);
+      prefsDebounceTimer = setTimeout(() => {
+        prefsDebounceTimer = undefined;
+        if (closed) return;
+        for (const record of sessions.values()) {
+          record.topologyChanged();
+        }
+      }, 150);
+      prefsDebounceTimer.unref?.();
+    });
+    prefsWatcher.on('error', () => {
+      // Ignore transient filesystem watcher errors
+    });
+    prefsWatcher.unref?.();
+  } catch {
+    // Ignore watcher setup error when parent directory does not exist yet
+  }
+
   let quiescing;
   const quiesce = () => {
     if (quiescing !== undefined) return quiescing;
     closed = true;
+    if (prefsDebounceTimer !== undefined) {
+      clearTimeout(prefsDebounceTimer);
+      prefsDebounceTimer = undefined;
+    }
+    if (prefsWatcher !== undefined) {
+      try {
+        prefsWatcher.close();
+      } catch {
+        // Ignore watcher close errors
+      }
+      prefsWatcher = undefined;
+    }
     const records = [...sessions.values()];
     quiescing = (async () => {
       const disposals = await Promise.allSettled(records.map((r) => r.close('ACP bridge disposed')));

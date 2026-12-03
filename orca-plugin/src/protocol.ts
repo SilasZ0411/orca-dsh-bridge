@@ -10,6 +10,38 @@ export interface DshProviderSummary {
   baseHost: string
 }
 
+export interface DshModelEntry {
+  id: string
+  name: string
+  efforts: string[]
+  defaultEffort?: string
+  description?: string
+}
+
+export interface DshProviderCatalogEntry {
+  id: string
+  label: string
+  kind: 'builtin-account' | 'builtin-api' | 'custom'
+  baseHost: string
+  models: DshModelEntry[]
+}
+
+export interface DshDefaultSelection {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+export interface DshBridgePrefs {
+  visibleProviders: string[] | null
+  defaultSelection: DshDefaultSelection | null
+}
+
+export interface DshSavePrefsInput {
+  visibleProviders?: string[] | null
+  defaultSelection?: DshDefaultSelection | null
+}
+
 export interface DshLauncherStatus {
   configured: boolean
   exists: boolean
@@ -34,6 +66,8 @@ export interface DshBridgeStatus {
   bundles: string[]
   installedPlugins: DshPluginEntry[]
   providers: DshProviderSummary[]
+  providerCatalog: DshProviderCatalogEntry[]
+  prefs: DshBridgePrefs
   launcher: DshLauncherStatus
   workspaceName: string | null
   lastSmokeTest: DshSmokeTestResult | null
@@ -51,6 +85,7 @@ declare module 'orca' {
     'dsh.status': { output: DshBridgeStatus }
     'dsh.refresh': { output: DshBridgeStatus }
     'dsh.smokeTest': { output: DshSmokeTestResult }
+    'dsh.savePrefs': { input: DshSavePrefsInput; output: DshBridgeStatus }
     'dsh.launchChat': { input?: { prompt?: string }; output: DshLaunchResult }
   }
   interface PluginPanelEvents {

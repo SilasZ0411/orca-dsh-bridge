@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -158,13 +159,23 @@ function flattenGroupOptions(opt) {
 async function main() {
   testVersion();
 
+  const tmpPrefsDir = mkdtempSync(join(tmpdir(), 'orca-dsh-e2e-'));
+  const isolatedPrefsPath = join(tmpPrefsDir, 'orca-bridge-prefs.json');
+  const childEnv = {
+    ...process.env,
+    ORCA_DSH_PREFS_PATH: isolatedPrefsPath,
+  };
+  delete childEnv.ORCA_DSH_PROVIDERS;
+
   const proc = process.platform === 'win32'
     ? spawn('cmd.exe', ['/d', '/c', cmdPath, 'acp'], {
         cwd: projectRoot,
+        env: childEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
       })
     : spawn(cmdPath, ['acp'], {
         cwd: projectRoot,
+        env: childEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
@@ -176,7 +187,7 @@ async function main() {
       protocolVersion: 1,
       clientInfo: { name: 'orca-dsh-e2e', version: '0.1.0' },
       clientCapabilities: {},
-    }, 30000);
+    }, 60000);
     assert.equal(init.agentCapabilities?.loadSession, true, 'loadSession capability must be true');
     assert.ok(init.agentCapabilities?.sessionCapabilities?.delete, 'sessionCapabilities.delete must be present');
     log(`PASS initialize => agent=${init.agentInfo?.name} protocol=${init.protocolVersion}`);
@@ -193,9 +204,13 @@ async function main() {
     assert.ok(modeOpt, 'configOptions must include mode');
     const flatModels = flattenGroupOptions(modelOpt);
     assert.ok(flatModels.length > 0, 'model catalog must be non-empty');
+    assert.ok(
+      flatModels.some((m) => m.group === 'cpa' && m.name.startsWith('[CPA] ')),
+      'CPA models must carry [CPA] provider prefix',
+    );
     log(`PASS session/new => id=${s1.sessionId}, models=${flatModels.length}, currentModel=${modelOpt.currentValue}, currentMode=${modeOpt.currentValue}`);
 
-    // 3. session/set_config_option (mode, model, reasoning_effort)
+    // 3. session/set_config_option (mode, model -> config_option_update, non-empty reasoning_effort low -> high)
     const modeRes = await client.request('session/set_config_option', {
       sessionId: s1.sessionId,
       configId: modeOpt.id,
@@ -205,9 +220,10 @@ async function main() {
     assert.equal(updatedMode?.currentValue, 'auto', 'mode must update to auto');
 
     const preferredModel =
-      flatModels.find((m) => m.name === 'deepseek-v4.1-flash') ??
+      flatModels.find((m) => m.value === JSON.stringify(['cpa', 'deepseek-v4.1-flash'])) ??
       flatModels.find((m) => m.group === 'cpa') ??
       flatModels[0];
+    client.drainNotifications();
     const modelRes = await client.request('session/set_config_option', {
       sessionId: s1.sessionId,
       configId: modelOpt.id,
@@ -215,18 +231,48 @@ async function main() {
     });
     const updatedModelOpt = findConfigOption(modelRes.configOptions, (o) => o.category === 'model');
     assert.equal(updatedModelOpt?.currentValue, preferredModel.value, 'model must update');
+    const configNotifs = client
+      .drainNotifications()
+      .map((n) => n.params?.update)
+      .filter((u) => u?.sessionUpdate === 'config_option_update');
+    assert.ok(configNotifs.length >= 1, 'set_config_option must emit session/update config_option_update');
 
     const effortOpt = findConfigOption(modelRes.configOptions, (o) => o.category === 'thought_level');
-    if (effortOpt && effortOpt.options?.some((o) => o.value === 'high')) {
-      const effortRes = await client.request('session/set_config_option', {
-        sessionId: s1.sessionId,
-        configId: effortOpt.id,
-        value: 'high',
-      });
-      const updatedEffort = findConfigOption(effortRes.configOptions, (o) => o.category === 'thought_level');
-      assert.equal(updatedEffort?.currentValue, 'high', 'reasoning_effort must update to high');
+    if (effortOpt) {
+      assert.ok(
+        (effortOpt.options ?? []).every((o) => typeof o.value === 'string' && o.value.length > 0),
+        'reasoning_effort options must never contain empty string values',
+      );
+      assert.ok(
+        typeof effortOpt.currentValue === 'string' && effortOpt.currentValue.length > 0,
+        'reasoning_effort currentValue must be non-empty',
+      );
+      if (effortOpt.options?.some((o) => o.value === 'low')) {
+        const lowRes = await client.request('session/set_config_option', {
+          sessionId: s1.sessionId,
+          configId: effortOpt.id,
+          value: 'low',
+        });
+        assert.equal(
+          findConfigOption(lowRes.configOptions, (o) => o.category === 'thought_level')?.currentValue,
+          'low',
+          'reasoning_effort must update to low',
+        );
+      }
+      if (effortOpt.options?.some((o) => o.value === 'high')) {
+        const effortRes = await client.request('session/set_config_option', {
+          sessionId: s1.sessionId,
+          configId: effortOpt.id,
+          value: 'high',
+        });
+        assert.equal(
+          findConfigOption(effortRes.configOptions, (o) => o.category === 'thought_level')?.currentValue,
+          'high',
+          'reasoning_effort must update back to high',
+        );
+      }
     }
-    log(`PASS set_config_option => mode=auto, model=${preferredModel.value}`);
+    log(`PASS set_config_option => mode=auto, model=${preferredModel.value}, effort=${effortOpt?.currentValue ?? 'n/a'}`);
 
     // 4. session/prompt (live streaming check without duplicate emission)
     client.drainNotifications();
@@ -308,7 +354,10 @@ async function main() {
     } catch {
       proc.kill();
     }
+    rmSync(tmpPrefsDir, { recursive: true, force: true });
     process.exit(1);
+  } finally {
+    rmSync(tmpPrefsDir, { recursive: true, force: true });
   }
 }
 

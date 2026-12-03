@@ -21,7 +21,7 @@ bin/orca-dsh-acp.cmd (.mjs)
   ├── config/orca-acp-overlay.yml# 屏蔽 Web/TUI/遥测入口，挂载增强型 orca-acp 插件
   └── packages/dsh-acp-orca/     # 增强型 Cordis ACP 插件：
         • 实时流式 text-delta / reasoning-delta（带 commit 去重）
-        • 完整模型目录 + reasoning_effort + 3 档权限映射 (approve/smart_approve/auto)
+        • 完整模型目录（含供应商前缀 `[CPA]` / `[DeepSeek 账号]` / `[DeepSeek API]`、可按供应商过滤）、多档 `reasoning_effort` + 3 档权限映射 (approve/smart_approve/auto)
         • 工具分类 (read/edit/search/execute/fetch) + locations + _meta.goose.toolCall
         • session/load 历史回放 + session/delete 探针清理
 ```
@@ -65,6 +65,8 @@ node bin/orca-dsh-acp.mjs --version
 | 变量名 | 说明 | 默认值 |
 | --- | --- | --- |
 | `ORCA_DSH_PROFILE` | 强制指定要加载的 DSH Profile 名称 | 自动按 `desktop → dsh-tui → web → acp` 探测 |
+| `ORCA_DSH_PROVIDERS` | 逗号分隔的供应商 ID 列表（如 `cpa`），用于只暴露指定供应商 | 全部供应商（或读取插件保存的过滤偏好） |
+| `ORCA_DSH_PREFS_PATH` | 自定义桥接偏好文件路径 | `~/.dsh/orca-bridge-prefs.json` |
 | `ORCA_DSH_INSTALL_DIR` | 手动指定全局 `@deepseek-ai/dsh` 包目录 | 自动探测全局 npm 目录 |
 | `ORCA_DSH_ACP_DEBUG` | 设为 `1` 时向 `stderr` 输出启动调试信息 | 未开启 |
 
@@ -73,7 +75,8 @@ node bin/orca-dsh-acp.mjs --version
 `orca-plugin/` 是一个标准的 Orca `trusted-worker` + 声明式组件侧边栏插件，提供：
 
 - 当前激活的 DSH Profile、Agent 预设（如 `ptc`）、默认模型与权限档位总览
-- 已安装 DSH 插件列表与模型 Provider 摘要（**仅展示元信息，绝不读取或暴露任何 API Key**）
+- **供应商 → 模型 → 推理强度二级联动选择器**：先选择 `CPA` / `DeepSeek 内置账号` / `DeepSeek API`，再浏览该供应商的模型列表与支持的多档推理强度，并可一键将原生下拉菜单过滤为仅显示当前供应商或设为新会话默认配置（仅读取元信息，绝不读取或暴露任何 API Key）
+- 已安装 DSH 插件列表与模型配置概览
 - 一键启动 DSH 原生对话（支持附带初始 Prompt）与一键自检（Smoke Test）
 - 状态栏实时指示器与命令面板快捷命令
 
