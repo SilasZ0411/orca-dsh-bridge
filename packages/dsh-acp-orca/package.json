@@ -1,0 +1,11 @@
+{
+  "name": "dsh-acp-orca",
+  "version": "0.1.0",
+  "description": "Enhanced ACP Cordis plugin bridging full DeepSeek Harness profiles into Orca Native Chat",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,21 @@
+{
+  "name": "orca-dsh-bridge",
+  "version": "0.1.0",
+  "description": "Bridge full DeepSeek Harness (DSH) profiles and plugins into Orca Native Chat via ACP, plus a companion Orca plugin.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "orca-dsh-acp": "./bin/orca-dsh-acp.mjs"
+  },
+  "scripts": {
+    "test": "node scripts/test-unit.mjs",
+    "verify:version": "node bin/orca-dsh-acp.mjs --version",
+    "verify:acp": "node scripts/verify-acp-e2e.mjs",
+    "plugin:validate": "orca plugin validate ./orca-plugin",
+    "plugin:test": "orca plugin test ./orca-plugin",
+    "plugin:check": "orca plugin check ./orca-plugin"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

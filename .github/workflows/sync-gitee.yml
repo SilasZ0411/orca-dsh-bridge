@@ -1,0 +1,28 @@
+name: Sync to Gitee
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Mirror repository to Gitee
+        env:
+          GITEE_REPO_URL: ${{ secrets.GITEE_REPO_URL }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "$GITEE_REPO_URL" ] || [ -z "$GITEE_TOKEN" ]; then
+            echo "GITEE_REPO_URL or GITEE_TOKEN secret is not configured; skipping Gitee mirror."
+            exit 0
+          fi
+          CLEAN_URL="${GITEE_REPO_URL#https://}"
+          git remote add gitee "https://oauth2:${GITEE_TOKEN}@${CLEAN_URL}"
+          git push --force gitee "refs/heads/main:refs/heads/main"
+          git push --tags --force gitee

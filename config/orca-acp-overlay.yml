@@ -1,0 +1,64 @@
+# Cordis overlay applied on top of the active DSH profile (e.g. desktop / dsh-tui / web / acp)
+# Keeps all agent presets, memory/tool plugins, MCP servers, credentials, and custom LLM providers,
+# while disabling interactive Web/TUI/HMR/telemetry/terminal-hook entrypoints and mounting orca-acp.
+
+# Disable Web / Electron / HMR / Telemetry layers
+- id: hmr
+  disabled: true
+- id: web-startup
+  disabled: true
+- id: webserver
+  disabled: true
+- id: web-runtime
+  disabled: true
+- id: client-hmr
+  disabled: true
+- id: connection
+  disabled: true
+- id: file-upload
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true
+- id: dsh-market
+  disabled: true
+- id: plugin-market
+  disabled: true
+- id: ui-plugin-market
+  disabled: true
+- id: session-log-download
+  disabled: true
+- id: open-in-app
+  disabled: true
+- id: directory-picker
+  disabled: true
+- id: session-controller
+  disabled: true
+- id: harness-dev-context
+  disabled: true
+- id: ui-deliverables
+  disabled: true
+- id: cot-translation
+  disabled: true
+
+# Disable TUI interactive entrypoints when falling back to dsh-tui profile
+- id: dsh-tui
+  disabled: true
+- id: dsh-tui-webserver
+  disabled: true
+
+# Disable stock acp rows when running over the stock acp profile
+- id: acp
+  disabled: true
+- id: acp-app-startup
+  disabled: true
+
+# Disable Orca terminal Claude-hook shim so ACP does not double-report PTY hooks
+- id: orca-agent-hooks
+  disabled: true
+
+# Mount enhanced ACP adapter for Orca Native Chat
+- insert:
+    - id: orca-acp
+      name: '../packages/dsh-acp-orca/index.mjs'

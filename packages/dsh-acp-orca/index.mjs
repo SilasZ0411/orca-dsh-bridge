@@ -1,0 +1,540 @@
+import { randomUUID } from 'node:crypto';
+import { realpath, rm } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import { Readable, Writable } from 'node:stream';
+
+import { supportsAcpImagePrompts } from './content.mjs';
+import { loadDshDeps } from './dsh-deps.mjs';
+import { AcpMcpConfigError } from './mcp.mjs';
+import { AcpModelConfigError } from './model-control.mjs';
+import { OrcaAcpSession } from './session.mjs';
+
+const ACP_STDOUT_SYMBOL = Symbol.for('orca.dsh.acp.stdout');
+const DEFAULT_SESSION_LIST_PAGE_SIZE = 100;
+
+const deps = await loadDshDeps();
+
+export const name = 'orca-acp';
+export const inject = ['agents', 'llm', 'sessionPersistence', 'sessions'];
+
+function resolveAgentOptions(ctx) {
+  const defaults = ctx.get('agentDefaultModel');
+  if (defaults) {
+    return {
+      get provider() {
+        return defaults.currentSelection().provider;
+      },
+      get model() {
+        return defaults.currentSelection().model;
+      },
+      get reasoningEffort() {
+        return defaults.currentSelection().reasoningEffort;
+      },
+    };
+  }
+  return {};
+}
+
+async function resolveDefaultRouteForInit(ctx) {
+  const defaults = ctx.get('agentDefaultModel');
+  if (defaults) {
+    try {
+      return defaults.currentSelection();
+    } catch {
+      // Ignore unconfigured defaults
+    }
+  }
+  try {
+    for (const provider of ctx.llm.listProviders()) {
+      const models = await ctx.llm.listModels(provider.id);
+      if (models.length > 0) {
+        return { provider: provider.id, model: models[0].id };
+      }
+    }
+  } catch {
+    // Ignore catalog probe error during initialize
+  }
+  return {};
+}
+
+function validateWorkspaceParams(params, RequestError) {
+  if (!isAbsolute(params.cwd)) {
+    throw RequestError.invalidParams(undefined, `cwd must be an absolute path: ${params.cwd}`);
+  }
+  if (
+    params.additionalDirectories !== undefined &&
+    params.additionalDirectories !== null &&
+    params.additionalDirectories.length > 0
+  ) {
+    throw RequestError.invalidParams(undefined, 'additionalDirectories is not supported');
+  }
+}
+
+async function sameDirectory(left, right) {
+  if (left === undefined) return false;
+  try {
+    const [realLeft, realRight] = await Promise.all([realpath(left), realpath(right)]);
+    return realLeft === realRight;
+  } catch {
+    return resolve(left) === resolve(right);
+  }
+}
+
+function compareSessionIds(left, right) {
+  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
+function decodeSessionListCursor(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error('session/list cursor is invalid');
+  try {
+    const decoded = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    const createdAt = Array.isArray(decoded) ? decoded[0] : undefined;
+    const sessionId = Array.isArray(decoded) ? decoded[1] : undefined;
+    if (
+      !Array.isArray(decoded) ||
+      decoded.length !== 2 ||
+      typeof createdAt !== 'number' ||
+      !Number.isSafeInteger(createdAt) ||
+      createdAt < 0 ||
+      typeof sessionId !== 'string' ||
+      sessionId.length === 0
+    ) {
+      throw new Error('invalid cursor fields');
+    }
+    const canonical = Buffer.from(JSON.stringify(decoded), 'utf8').toString('base64url');
+    if (canonical !== value) throw new Error('non-canonical cursor');
+    return { createdAt, sessionId };
+  } catch {
+    throw new Error('session/list cursor is invalid');
+  }
+}
+
+function encodeSessionListCursor(entry) {
+  return Buffer.from(JSON.stringify([entry.createdAt, entry.sessionId]), 'utf8').toString('base64url');
+}
+
+function isAfterSessionListCursor(entry, cursor) {
+  return (
+    entry.createdAt < cursor.createdAt ||
+    (entry.createdAt === cursor.createdAt && compareSessionIds(entry.sessionId, cursor.sessionId) > 0)
+  );
+}
+
+export function apply(ctx) {
+  const {
+    acpSdk: { agent: createAcpAgentApp, methods, ndJsonStream, PROTOCOL_VERSION, RequestError },
+    dshBrand: { brandString },
+    dshLlm: { errorChain },
+  } = deps;
+
+  const persistence = ctx.sessionPersistence;
+  const logger = ctx.logger;
+  const sessions = new Map();
+  const activating = new Set();
+  let closed = false;
+  let imagePromptEnabled = false;
+
+  const ownedRecord = (agent) => {
+    const record = sessions.get(agent.session.id);
+    return record?.owns(agent) === true ? record : undefined;
+  };
+
+  const assertOpen = () => {
+    if (closed) throw RequestError.internalError(undefined, 'the ACP bridge has been disposed');
+  };
+
+  const requireSession = (sessionId) => {
+    const record = sessions.get(sessionId);
+    if (record === undefined) throw RequestError.invalidParams(undefined, `unknown session: ${sessionId}`);
+    return record;
+  };
+
+  const notify = async (notification) => {
+    try {
+      await conn.notify(methods.client.session.update, notification);
+    } catch (error) {
+      logger.warn(`orca-acp: session/update failed: ${String(error)}`);
+    }
+  };
+
+  ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    ownedRecord(agent)?.onAssistantStream(frame);
+  });
+
+  ctx.on('session/event', (session, event) => {
+    const record = sessions.get(session.header.id);
+    if (record?.ownsSession(session) === true) {
+      record.onSessionEvent(session, event);
+    }
+  });
+
+  ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+    ownedRecord(agent)?.onInboxClaimed(message, turn);
+  });
+
+  ctx.on('agent/error', ({ agent, error }) => {
+    ownedRecord(agent)?.onAgentError(error);
+  });
+
+  ctx.on('agent/status', ({ agent, status }) => {
+    ownedRecord(agent)?.onAgentStatus(status);
+  });
+
+  ctx.on('llm/adapters-updated', () => {
+    for (const record of sessions.values()) {
+      record.topologyChanged();
+    }
+  });
+
+  ctx.on('approval/request', (request, next) => {
+    const record = ownedRecord(request.agent);
+    if (record === undefined || request.callId === undefined) return next();
+    if (record.currentAcpMode === 'auto') {
+      return Promise.resolve('allowed-once');
+    }
+    const callId = request.callId;
+    return record
+      .drainUpdates()
+      .then(() =>
+        conn.request(methods.client.session.requestPermission, {
+          sessionId: record.agent.session.id,
+          toolCall: { toolCallId: callId },
+          options: [
+            { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }),
+      )
+      .then(({ outcome }) => {
+        if (outcome.outcome === 'cancelled') return 'cancelled';
+        return outcome.optionId === 'allow-once' ? 'allowed-once' : 'rejected';
+      });
+  });
+
+  async function resumeSessionCommon(params, signal, replay) {
+    assertOpen();
+    validateWorkspaceParams(params, RequestError);
+    const sessionId = brandString(params.sessionId);
+
+    const existing = sessions.get(sessionId);
+    if (existing !== undefined) {
+      if (!(await sameDirectory(existing.agent.session.header.cwd, params.cwd))) {
+        throw RequestError.invalidParams(undefined, `session cwd does not match: ${params.cwd}`);
+      }
+      if (replay) {
+        await existing.replayHistory();
+      }
+      return { configOptions: await existing.configOptions(signal) };
+    }
+
+    if (activating.has(sessionId) || ctx.sessions.get(sessionId) !== undefined) {
+      throw RequestError.invalidParams(undefined, `session is already active: ${sessionId}`);
+    }
+    activating.add(sessionId);
+    try {
+      const persisted = (await persistence.stat(sessionId, { signal }))?.header;
+      if (persisted === undefined || persisted.origin === 'subagent') {
+        throw RequestError.invalidParams(undefined, `session is not resumable: ${sessionId}`);
+      }
+      if (!(await sameDirectory(persisted.cwd, params.cwd))) {
+        throw RequestError.invalidParams(undefined, `session cwd does not match: ${params.cwd}`);
+      }
+
+      let record;
+      try {
+        record = await OrcaAcpSession.resume(ctx, deps, {
+          sessionId,
+          cwd: params.cwd,
+          mcpServers: params.mcpServers ?? [],
+          persistedPresetId: persisted.agentPreset,
+          agentOptions: resolveAgentOptions(ctx),
+          signal,
+          notify,
+        });
+      } catch (error) {
+        if (error instanceof AcpMcpConfigError) {
+          throw RequestError.invalidParams(undefined, error.message);
+        }
+        throw error;
+      }
+
+      if (!(await sameDirectory(record.agent.session.header.cwd, params.cwd))) {
+        await record.close('session/resume cwd mismatch');
+        throw RequestError.invalidParams(undefined, `session cwd does not match: ${params.cwd}`);
+      }
+      if (closed) {
+        await record.close('connection closed during session/resume');
+        throw RequestError.internalError(undefined, 'connection closed during session/resume');
+      }
+
+      sessions.set(sessionId, record);
+      try {
+        if (replay) {
+          await record.replayHistory();
+        }
+        return { configOptions: await record.configOptions(signal) };
+      } catch (error) {
+        sessions.delete(sessionId);
+        await record.close('session/resume option discovery failed');
+        throw error;
+      }
+    } finally {
+      activating.delete(sessionId);
+    }
+  }
+
+  const implementation = {
+    async initialize() {
+      const route = await resolveDefaultRouteForInit(ctx);
+      imagePromptEnabled = await supportsAcpImagePrompts(ctx, route.provider, route.model);
+      return {
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: 'deepseek-harness-orca-acp', version: '0.1.0' },
+        agentCapabilities: {
+          loadSession: true,
+          mcpCapabilities: { http: true },
+          promptCapabilities: { image: imagePromptEnabled, audio: false, embeddedContext: false },
+          sessionCapabilities: { close: {}, list: {}, resume: {}, delete: {} },
+        },
+        authMethods: [],
+      };
+    },
+
+    async authenticate() {
+      return {};
+    },
+
+    async newSession(params, signal) {
+      assertOpen();
+      validateWorkspaceParams(params, RequestError);
+      const sessionId = brandString(randomUUID());
+
+      let agentOptions = resolveAgentOptions(ctx);
+      if (!agentOptions.provider || !agentOptions.model) {
+        agentOptions = await resolveDefaultRouteForInit(ctx);
+      }
+
+      let record;
+      try {
+        record = await OrcaAcpSession.create(ctx, deps, {
+          sessionId,
+          cwd: params.cwd,
+          mcpServers: params.mcpServers ?? [],
+          agentOptions,
+          signal,
+          notify,
+        });
+      } catch (error) {
+        if (error instanceof AcpMcpConfigError) {
+          throw RequestError.invalidParams(undefined, error.message);
+        }
+        throw error;
+      }
+
+      if (closed) {
+        await record.close('connection closed during session/new');
+        throw RequestError.internalError(undefined, 'connection closed during session/new');
+      }
+
+      sessions.set(sessionId, record);
+      try {
+        const configOptions = await record.configOptions(signal);
+        assertOpen();
+        await ctx.sessions.flush(record.agent.session);
+        assertOpen();
+        return { sessionId, configOptions };
+      } catch (error) {
+        sessions.delete(sessionId);
+        await record.close('session/new activation failed');
+        throw error;
+      }
+    },
+
+    loadSession(params, signal) {
+      return resumeSessionCommon(params, signal, true);
+    },
+
+    resumeSession(params, signal) {
+      return resumeSessionCommon(params, signal, false);
+    },
+
+    async listSessions(params, signal) {
+      assertOpen();
+      if (params.cwd !== undefined && params.cwd !== null && !isAbsolute(params.cwd)) {
+        throw RequestError.invalidParams(undefined, `cwd must be an absolute path: ${params.cwd}`);
+      }
+      let cursor;
+      try {
+        cursor = decodeSessionListCursor(params.cursor);
+      } catch (error) {
+        throw RequestError.invalidParams(undefined, error.message);
+      }
+      const listed = await persistence.list({ signal });
+      const filtered = await Promise.all(
+        listed.map(async ({ header }) => {
+          if (
+            sessions.has(header.id) ||
+            activating.has(header.id) ||
+            ctx.sessions.get(header.id) !== undefined ||
+            header.origin === 'subagent' ||
+            header.cwd === undefined ||
+            !isAbsolute(header.cwd)
+          ) {
+            return undefined;
+          }
+          if (params.cwd !== undefined && params.cwd !== null && !(await sameDirectory(header.cwd, params.cwd))) {
+            return undefined;
+          }
+          return { sessionId: header.id, cwd: header.cwd, createdAt: header.createdAt };
+        }),
+      );
+      const entries = filtered
+        .filter((entry) => entry !== undefined)
+        .sort((left, right) => right.createdAt - left.createdAt || compareSessionIds(left.sessionId, right.sessionId));
+      const remaining =
+        cursor === undefined ? entries : entries.filter((entry) => isAfterSessionListCursor(entry, cursor));
+      const page = remaining.slice(0, DEFAULT_SESSION_LIST_PAGE_SIZE);
+      const next = remaining.length > page.length ? page.at(-1) : undefined;
+      return {
+        sessions: page.map(({ sessionId, cwd }) => ({ sessionId, cwd })),
+        ...(next === undefined ? {} : { nextCursor: encodeSessionListCursor(next) }),
+      };
+    },
+
+    async setSessionConfigOption(params, signal) {
+      assertOpen();
+      const record = requireSession(brandString(params.sessionId));
+      try {
+        return { configOptions: await record.setConfig(params.configId, params.value, signal) };
+      } catch (error) {
+        if (error instanceof AcpModelConfigError) {
+          throw RequestError.invalidParams(undefined, error.message);
+        }
+        throw error;
+      }
+    },
+
+    async setSessionMode(params, signal) {
+      assertOpen();
+      const record = requireSession(brandString(params.sessionId));
+      try {
+        await record.setConfig('mode', params.modeId, signal);
+        return {};
+      } catch (error) {
+        if (error instanceof AcpModelConfigError) {
+          throw RequestError.invalidParams(undefined, error.message);
+        }
+        throw error;
+      }
+    },
+
+    async closeSession(params) {
+      assertOpen();
+      const sessionId = brandString(params.sessionId);
+      const record = requireSession(sessionId);
+      try {
+        await record.close('ACP session closed');
+      } catch (error) {
+        throw RequestError.internalError(undefined, `session close failed: ${errorChain(error)}`);
+      } finally {
+        if (sessions.get(sessionId) === record) sessions.delete(sessionId);
+      }
+      return {};
+    },
+
+    async deleteSession(params, signal) {
+      assertOpen();
+      const sessionId = brandString(params.sessionId);
+      const active = sessions.get(sessionId);
+      if (active) {
+        try {
+          await active.close('ACP session deleted');
+        } finally {
+          if (sessions.get(sessionId) === active) sessions.delete(sessionId);
+        }
+      }
+      const snapshot = await persistence.stat(sessionId, { signal }).catch(() => undefined);
+      const filePath = snapshot?.location?.path;
+      if (typeof filePath === 'string' && filePath.length > 0) {
+        const parentDir = dirname(filePath);
+        if (basename(parentDir) === sessionId) {
+          await rm(parentDir, { recursive: true, force: true }).catch(() => {});
+        } else {
+          await rm(filePath, { force: true }).catch(() => {});
+        }
+      }
+      return {};
+    },
+
+    async prompt(params, requestSignal) {
+      assertOpen();
+      const record = requireSession(brandString(params.sessionId));
+      return record.prompt(params, imagePromptEnabled, requestSignal);
+    },
+
+    cancel(params) {
+      sessions.get(brandString(params.sessionId))?.cancel();
+      return Promise.resolve();
+    },
+  };
+
+  const stdoutWebStream =
+    globalThis[ACP_STDOUT_SYMBOL] ?? Writable.toWeb(process.stdout);
+  const stdinWebStream = Readable.toWeb(process.stdin);
+  const stream = ndJsonStream(stdoutWebStream, stdinWebStream);
+
+  const app = createAcpAgentApp({ name: 'deepseek-harness-orca-acp' })
+    .onRequest(methods.agent.initialize, () => implementation.initialize())
+    .onRequest(methods.agent.authenticate, () => implementation.authenticate())
+    .onRequest(methods.agent.session.new, ({ params, signal }) => implementation.newSession(params, signal))
+    .onRequest(methods.agent.session.load, ({ params, signal }) => implementation.loadSession(params, signal))
+    .onRequest(methods.agent.session.list, ({ params, signal }) => implementation.listSessions(params, signal))
+    .onRequest(methods.agent.session.resume, ({ params, signal }) => implementation.resumeSession(params, signal))
+    .onRequest(methods.agent.session.close, ({ params }) => implementation.closeSession(params))
+    .onRequest(methods.agent.session.delete, ({ params, signal }) => implementation.deleteSession(params, signal))
+    .onRequest(methods.agent.session.setConfigOption, ({ params, signal }) =>
+      implementation.setSessionConfigOption(params, signal),
+    )
+    .onRequest(methods.agent.session.setMode, ({ params, signal }) => implementation.setSessionMode(params, signal))
+    .onRequest(methods.agent.session.prompt, ({ params, signal }) => implementation.prompt(params, signal))
+    .onNotification(methods.agent.session.cancel, ({ params }) => implementation.cancel(params));
+
+  const connection = app.connect(stream);
+  const conn = connection.client;
+
+  let quiescing;
+  const quiesce = () => {
+    if (quiescing !== undefined) return quiescing;
+    closed = true;
+    const records = [...sessions.values()];
+    quiescing = (async () => {
+      const disposals = await Promise.allSettled(records.map((r) => r.close('ACP bridge disposed')));
+      for (const record of records) {
+        if (sessions.get(record.agent.session.id) === record) {
+          sessions.delete(record.agent.session.id);
+        }
+      }
+      const failures = disposals.filter((r) => r.status === 'rejected').map((r) => r.reason);
+      if (failures.length > 0) {
+        const detail = failures.map((f) => errorChain(f)).join('; ');
+        logger.warn(`orca-acp: teardown warnings: ${detail}`);
+      }
+    })();
+    return quiescing;
+  };
+
+  void connection.closed
+    .catch((error) => {
+      logger.warn(`orca-acp: connection closed with error: ${String(error)}`);
+    })
+    .then(quiesce)
+    .finally(() => {
+      // Allow Cordis fiber teardown in background, then exit cleanly when stdio disconnects.
+      setTimeout(() => {
+        void ctx.fiber.dispose().finally(() => process.exit(0));
+      }, 20);
+    });
+
+  ctx.effect(() => quiesce, 'orca-acp.connection');
+}

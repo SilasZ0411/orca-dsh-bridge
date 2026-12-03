@@ -1,0 +1,76 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-dsh-bridge",
+  "name": "Orca DSH Bridge",
+  "version": "0.1.0",
+  "description": "Inspect your active DeepSeek Harness (DSH) profile, plugins, and models, and launch DSH Native Chat in Orca.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "orca-dsh-bridge",
+        "title": "DSH Bridge",
+        "icon": "plug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "launch-dsh-chat",
+        "title": "DSH Bridge: Launch DSH Native Chat"
+      },
+      {
+        "id": "refresh-status",
+        "title": "DSH Bridge: Refresh Status"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "dsh-status",
+        "text": "DSH",
+        "icon": "plug",
+        "tooltip": "DeepSeek Harness ACP Bridge status",
+        "command": "refresh-status"
+      }
+    ],
+    "settings": [
+      {
+        "key": "launcherPath",
+        "type": "string",
+        "title": "ACP Launcher Path",
+        "description": "Path to bin/orca-dsh-acp.cmd (Windows) or bin/orca-dsh-acp.mjs (macOS/Linux).",
+        "default": ""
+      },
+      {
+        "key": "profileOverride",
+        "type": "string",
+        "title": "DSH Profile Override",
+        "description": "Optional DSH profile name. Leave blank to auto-detect (desktop -> dsh-tui -> web -> acp).",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

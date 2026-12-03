@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+orca-plugin/.orca/
+orca-plugin/dist/
+orca-plugin/node_modules/
+coverage/
+tmp/
