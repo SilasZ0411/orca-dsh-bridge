@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -434,9 +434,35 @@ async function probeLauncherVersion(launcherPath: string): Promise<string | null
   }
 }
 
+function resolveLauncherPath(configuredPath: string): string | null {
+  const trimmed = configuredPath.trim()
+  return trimmed || resolveDefaultLauncherPath() || null
+}
+
+function touchLauncherFile(configuredPath: string): boolean {
+  const target = resolveLauncherPath(configuredPath)
+  if (!target || !existsSync(target)) return false
+  try {
+    const now = new Date()
+    utimesSync(target, now, now)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function readLauncherSetting(orca: OrcaWorkerApi): Promise<string> {
+  try {
+    const all = await orca.settings.get()
+    return typeof all.launcherPath === 'string' ? all.launcherPath : ''
+  } catch {
+    return ''
+  }
+}
+
 async function inspectLauncher(configuredPath: string): Promise<DshLauncherStatus> {
   const trimmed = configuredPath.trim()
-  const detected = trimmed || resolveDefaultLauncherPath() || ''
+  const detected = resolveLauncherPath(configuredPath)
   if (!detected) {
     return {
       configured: false,
@@ -577,6 +603,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('dsh.status', async () => collectStatus(orca))
 
   orca.panels.handle('dsh.refresh', async () => {
+    touchLauncherFile(await readLauncherSetting(orca))
     const status = await collectStatus(orca)
     orca.panels.post('dsh.statusChanged', status)
     return status
@@ -596,6 +623,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           : current.defaultSelection
     }
     writeBridgePrefs(prefsPath, next)
+    touchLauncherFile(await readLauncherSetting(orca))
     const status = await collectStatus(orca)
     orca.panels.post('dsh.statusChanged', status)
     return status
@@ -642,6 +670,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('refresh-status', async () => {
+    touchLauncherFile(await readLauncherSetting(orca))
     const status = await collectStatus(orca)
     orca.panels.post('dsh.statusChanged', status)
     return status.activeProfile

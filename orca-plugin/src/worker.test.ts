@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -8,13 +8,18 @@ test('reports status, manages bridge prefs, runs smoke test, and launches DSH vi
   const prevPrefsPath = process.env.ORCA_DSH_PREFS_PATH
   const tmpDir = mkdtempSync(join(tmpdir(), 'orca-dsh-plugin-'))
   const prefsFile = join(tmpDir, 'orca-bridge-prefs.json')
+  const dummyLauncher = join(tmpDir, 'orca-dsh-acp.cmd')
+  writeFileSync(dummyLauncher, '@echo off\r\nif "%1"=="--version" echo 1.42.0\r\n', 'utf8')
+  const oldDate = new Date(Date.now() - 60_000)
+  utimesSync(dummyLauncher, oldDate, oldDate)
+  const initialMtimeMs = statSync(dummyLauncher).mtimeMs
   process.env.ORCA_DSH_PREFS_PATH = prefsFile
 
   try {
     const launched: Array<{ workspaceId: string; agent: string; prompt?: string }> = []
     const host = mockHost({
       storage: {},
-      settings: { launcherPath: '', profileOverride: '' },
+      settings: { launcherPath: dummyLauncher, profileOverride: '' },
       results: {
         'workspace.readContext': {
           workspaceId: 'ws-demo',
@@ -56,6 +61,10 @@ test('reports status, manages bridge prefs, runs smoke test, and launches DSH vi
     assert.equal(saved.defaultModel, 'deepseek-account / deepseek-v4-pro')
     const persisted = JSON.parse(readFileSync(prefsFile, 'utf8'))
     assert.deepEqual(persisted.visibleProviders, ['cpa'])
+    assert.ok(
+      statSync(dummyLauncher).mtimeMs > initialMtimeMs,
+      'dsh.savePrefs must touch the launcher file mtime so Orca invalidates its stale catalog cache'
+    )
 
     const reset = await worker.request('dsh.savePrefs', {
       visibleProviders: null,

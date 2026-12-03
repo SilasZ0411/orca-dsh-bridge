@@ -430,7 +430,7 @@ export default function Panel() {
                   if (!activeProvider) return
                   void savePrefs(
                     { visibleProviders: [activeProvider.id] },
-                    `原生模型菜单已切换为仅显示：${activeProvider.label}（已打开的对话会自动实时刷新）`
+                    `原生模型菜单已切换为仅显示：${activeProvider.label}，并已触发 Orca 目录缓存刷新（重新打开模型下拉框或新建对话后约 15–20 秒自动生效）`
                   )
                 }}
               >
@@ -443,7 +443,7 @@ export default function Panel() {
                 onPress={() =>
                   void savePrefs(
                     { visibleProviders: null },
-                    '原生模型菜单已恢复显示全部供应商'
+                    '原生模型菜单已恢复显示全部供应商，并已触发 Orca 目录缓存刷新（重新打开模型下拉框或新建对话后约 15–20 秒自动生效）'
                   )
                 }
               >
