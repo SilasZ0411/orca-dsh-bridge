@@ -26,6 +26,7 @@ import type {
   DshBridgeStatus,
   DshDefaultSelection,
   DshLaunchResult,
+  DshLaunchSlot,
   DshModelEntry,
   DshSavePrefsInput,
   DshSmokeTestResult
@@ -364,6 +365,25 @@ export default function Panel() {
           />
         ) : (
           <Stack gap="sm">
+            <Select
+              label="原生对话槽位 (Orca Slot)"
+              value={status.prefs.launchSlot}
+              disabled={busy}
+              options={[
+                { value: 'kilo', label: 'Kilocode（推荐：原生下拉框全模型可选推理强度）' },
+                { value: 'goose', label: 'Goose（兼容模式）' }
+              ]}
+              onChange={(value) => {
+                const slot: DshLaunchSlot = value === 'kilo' ? 'kilo' : 'goose'
+                void savePrefs(
+                  { launchSlot: slot },
+                  slot === 'kilo'
+                    ? '已将启动槽位切换为 Kilocode：请确保 Orca Settings → Agents → Kilocode → Custom Command 也指向启动器路径，即可在原生下拉框直接为所有模型选推理强度'
+                    : '已将启动槽位切换为 Goose（兼容模式）'
+                )
+              }}
+            />
+
             <Row justify="between" align="center" wrap>
               <Text size="xs" muted>
                 当前原生菜单：{visibleLabels ? `仅显示 ${visibleLabels}` : '全部供应商'}
@@ -548,7 +568,9 @@ export default function Panel() {
       <Callout tone="accent" title="One-Time Orca Native Chat Binding" icon="settings">
         <Stack gap="xs">
           <Text size="xs">
-            Open Orca Settings → Agents → Goose → Custom Command and point it to:
+            {status.prefs.launchSlot === 'kilo'
+              ? 'Open Orca Settings → Agents → Kilocode → Custom Command and point it to:'
+              : 'Open Orca Settings → Agents → Goose → Custom Command (建议切换到 Kilocode 槽位以在原生下拉框为所有模型选择推理强度) and point it to:'}
           </Text>
           <Code block>{status.launcher.displayPath}</Code>
         </Stack>

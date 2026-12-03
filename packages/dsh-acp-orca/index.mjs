@@ -7,8 +7,9 @@ import { Readable, Writable } from 'node:stream';
 import { supportsAcpImagePrompts } from './content.mjs';
 import { loadDshDeps } from './dsh-deps.mjs';
 import { AcpMcpConfigError } from './mcp.mjs';
-import { AcpModelConfigError } from './model-control.mjs';
+import { AcpModelConfigError, shouldAutoApproveAcpPermission } from './model-control.mjs';
 import { readBridgePrefs, resolveBridgePrefsPath } from './prefs.mjs';
+import { createStartupReadyGate } from './readiness.mjs';
 import { OrcaAcpSession } from './session.mjs';
 
 const ACP_STDOUT_SYMBOL = Symbol.for('orca.dsh.acp.stdout');
@@ -166,6 +167,10 @@ export function apply(ctx) {
   const activating = new Set();
   let closed = false;
   let imagePromptEnabled = false;
+  // Keep apply synchronous so DSH can finish boot and commit appReady.
+  const readyGate = createStartupReadyGate(ctx);
+  const waitUntilReady = (signal) =>
+    readyGate.wait(signal, () => RequestError.internalError(undefined, 'the ACP bridge has been disposed'));
 
   const ownedRecord = (agent) => {
     const record = sessions.get(agent.session.id);
@@ -222,7 +227,10 @@ export function apply(ctx) {
   ctx.on('approval/request', (request, next) => {
     const record = ownedRecord(request.agent);
     if (record === undefined || request.callId === undefined) return next();
-    if (record.currentAcpMode === 'auto') {
+    if (shouldAutoApproveAcpPermission(
+      record.currentAcpMode,
+      () => ctx.get('permissionPresets')?.current(record.agent.session),
+    )) {
       return Promise.resolve('allowed-once');
     }
     const callId = request.callId;
@@ -245,6 +253,8 @@ export function apply(ctx) {
   });
 
   async function resumeSessionCommon(params, signal, replay) {
+    assertOpen();
+    await waitUntilReady(signal);
     assertOpen();
     validateWorkspaceParams(params, RequestError);
     const sessionId = brandString(params.sessionId);
@@ -317,8 +327,11 @@ export function apply(ctx) {
   }
 
   const implementation = {
-    async initialize() {
-      const route = await resolvePreferredSelection(ctx, deps);
+    async initialize(signal) {
+      assertOpen();
+      await waitUntilReady(signal);
+      assertOpen();
+      const route = await resolvePreferredSelection(ctx, deps, signal);
       imagePromptEnabled = await supportsAcpImagePrompts(ctx, route.provider, route.model);
       return {
         protocolVersion: PROTOCOL_VERSION,
@@ -333,11 +346,16 @@ export function apply(ctx) {
       };
     },
 
-    async authenticate() {
+    async authenticate(signal) {
+      assertOpen();
+      await waitUntilReady(signal);
+      assertOpen();
       return {};
     },
 
     async newSession(params, signal) {
+      assertOpen();
+      await waitUntilReady(signal);
       assertOpen();
       validateWorkspaceParams(params, RequestError);
       const sessionId = brandString(randomUUID());
@@ -389,6 +407,8 @@ export function apply(ctx) {
     },
 
     async listSessions(params, signal) {
+      assertOpen();
+      await waitUntilReady(signal);
       assertOpen();
       if (params.cwd !== undefined && params.cwd !== null && !isAbsolute(params.cwd)) {
         throw RequestError.invalidParams(undefined, `cwd must be an absolute path: ${params.cwd}`);
@@ -474,6 +494,8 @@ export function apply(ctx) {
 
     async deleteSession(params, signal) {
       assertOpen();
+      await waitUntilReady(signal);
+      assertOpen();
       const sessionId = brandString(params.sessionId);
       const active = sessions.get(sessionId);
       if (active) {
@@ -514,8 +536,8 @@ export function apply(ctx) {
   const stream = ndJsonStream(stdoutWebStream, stdinWebStream);
 
   const app = createAcpAgentApp({ name: 'deepseek-harness-orca-acp' })
-    .onRequest(methods.agent.initialize, () => implementation.initialize())
-    .onRequest(methods.agent.authenticate, () => implementation.authenticate())
+    .onRequest(methods.agent.initialize, ({ signal }) => implementation.initialize(signal))
+    .onRequest(methods.agent.authenticate, ({ signal }) => implementation.authenticate(signal))
     .onRequest(methods.agent.session.new, ({ params, signal }) => implementation.newSession(params, signal))
     .onRequest(methods.agent.session.load, ({ params, signal }) => implementation.loadSession(params, signal))
     .onRequest(methods.agent.session.list, ({ params, signal }) => implementation.listSessions(params, signal))
@@ -563,6 +585,7 @@ export function apply(ctx) {
   const quiesce = () => {
     if (quiescing !== undefined) return quiescing;
     closed = true;
+    readyGate.dispose();
     if (prefsDebounceTimer !== undefined) {
       clearTimeout(prefsDebounceTimer);
       prefsDebounceTimer = undefined;

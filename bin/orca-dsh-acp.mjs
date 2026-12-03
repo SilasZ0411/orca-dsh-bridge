@@ -11,27 +11,49 @@ const projectRoot = resolve(__dirname, '..');
 
 const args = process.argv.slice(2);
 
-if (args.includes('--version') || args.includes('-V')) {
-  process.stdout.write(`${REPORTED_VERSION}\n`);
+async function writeStdoutAndExit(text) {
+  if (text.length > 0) {
+    await new Promise((resolveWrite, rejectWrite) => {
+      process.stdout.write(text, (error) => (error ? rejectWrite(error) : resolveWrite()));
+    });
+  }
   process.exit(0);
 }
 
+if (args.includes('--version') || args.includes('-V')) {
+  await writeStdoutAndExit(`${REPORTED_VERSION}\n`);
+}
+
 if (args.includes('--help') || args.includes('-h')) {
-  process.stdout.write(
+  await writeStdoutAndExit(
     [
       'orca-dsh-acp - DeepSeek Harness ACP bridge for Orca Native Chat',
       '',
       'Usage:',
-      '  orca-dsh-acp --version   Print advertised ACP adapter version',
-      '  orca-dsh-acp acp         Start DSH ACP JSON-RPC stdio server',
+      '  orca-dsh-acp --version          Print advertised ACP adapter version',
+      '  orca-dsh-acp models [--verbose] List available models in Kilo/OpenCode format',
+      '  orca-dsh-acp acp                Start DSH ACP JSON-RPC stdio server',
       '',
       'Environment variables:',
       '  ORCA_DSH_PROFILE       Override DSH profile (default: auto-detect desktop -> dsh-tui -> web -> acp)',
+      '  ORCA_DSH_PROVIDERS     Comma-separated provider IDs to expose (e.g. cpa)',
+      '  ORCA_DSH_SLOT          Force ACP dialect: kilo | goose (auto-detected under Orca)',
       '  ORCA_DSH_INSTALL_DIR   Override @deepseek-ai/dsh package directory',
       '  ORCA_DSH_ACP_DEBUG=1   Print extra diagnostics to stderr',
     ].join('\n') + '\n',
   );
-  process.exit(0);
+}
+
+if (args[0] === 'models') {
+  const { formatKiloModelsVerbose, loadProfileModelCatalog } = await import(
+    pathToFileURL(join(projectRoot, 'packages', 'dsh-acp-orca', 'catalog.mjs')).href
+  );
+  const catalog = loadProfileModelCatalog();
+  if (args.includes('--verbose')) {
+    await writeStdoutAndExit(formatKiloModelsVerbose(catalog));
+  }
+  const lines = catalog.flatMap((provider) => provider.models.map((model) => `${provider.id}/${model.id}`));
+  await writeStdoutAndExit(lines.length > 0 ? `${lines.join('\n')}\n` : '');
 }
 
 function isValidDshDir(dir) {

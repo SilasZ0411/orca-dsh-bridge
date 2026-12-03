@@ -26,6 +26,8 @@ export interface DshProviderCatalogEntry {
   models: DshModelEntry[]
 }
 
+export type DshLaunchSlot = 'kilo' | 'goose'
+
 export interface DshDefaultSelection {
   provider: string
   model: string
@@ -33,11 +35,13 @@ export interface DshDefaultSelection {
 }
 
 export interface DshBridgePrefs {
+  launchSlot: DshLaunchSlot
   visibleProviders: string[] | null
   defaultSelection: DshDefaultSelection | null
 }
 
 export interface DshSavePrefsInput {
+  launchSlot?: DshLaunchSlot
   visibleProviders?: string[] | null
   defaultSelection?: DshDefaultSelection | null
 }

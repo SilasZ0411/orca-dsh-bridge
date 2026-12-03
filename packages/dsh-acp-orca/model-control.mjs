@@ -1,4 +1,4 @@
-import { readBridgePrefs, resolveVisibleProviderFilter } from './prefs.mjs';
+import { isKiloDialect, readBridgePrefs, resolveVisibleProviderFilter } from './prefs.mjs';
 
 const MODEL_CONFIG_ID = 'model';
 const REASONING_CONFIG_ID = 'reasoning_effort';
@@ -8,6 +8,11 @@ const ACP_MODES = [
   { value: 'approve', name: 'Ask / Read-Only', description: 'Prompt before running modifying tools' },
   { value: 'smart_approve', name: 'Workspace Write', description: 'Allow workspace edits; ask when needed' },
   { value: 'auto', name: 'Full Access', description: 'Run tools without approval prompts' },
+];
+
+const KILO_MODES = [
+  { value: 'code', name: 'Code', description: 'Standard coding mode' },
+  { value: 'plan', name: 'Plan', description: 'Read-only planning mode' },
 ];
 
 const ACP_TO_DSH_PRESETS = {
@@ -27,6 +32,17 @@ function dshPresetToAcpMode(presetName) {
       return 'auto';
     default:
       return 'smart_approve';
+  }
+}
+
+export function shouldAutoApproveAcpPermission(mode, currentPreset) {
+  if (mode === 'auto') return true;
+  if (mode !== 'code') return false;
+  try {
+    const preset = currentPreset();
+    return preset === 'danger-full-access' || preset === 'auto';
+  } catch {
+    return false;
   }
 }
 
@@ -93,23 +109,35 @@ function providerSortRank(providerId, activeProviderId) {
 export class OrcaAcpModelControl {
   #tail = Promise.resolve();
   #hasResolvedState = false;
+  #kiloMode;
   #acpMode;
+  #initialCodePreset = 'danger-full-access';
+  #useDefaultEffort = false;
 
-  constructor(ctx, session, model, ReasoningEffortId) {
+  constructor(ctx, session, model, ReasoningEffortId, options = {}) {
     this.ctx = ctx;
     this.session = session;
     this.model = model;
     this.ReasoningEffortId = ReasoningEffortId;
+    this.#kiloMode = options.kiloMode ?? isKiloDialect();
 
     const presets = ctx.get('permissionPresets');
     if (presets) {
       try {
-        this.#acpMode = dshPresetToAcpMode(presets.current(session));
+        const rawPreset = presets.current(session);
+        this.#initialCodePreset = rawPreset && rawPreset !== 'read-only' ? rawPreset : 'danger-full-access';
+        this.#acpMode = this.#kiloMode
+          ? rawPreset === 'read-only'
+            ? 'plan'
+            : 'code'
+          : dshPresetToAcpMode(rawPreset);
       } catch {
-        this.#acpMode = 'smart_approve';
+        this.#initialCodePreset = 'danger-full-access';
+        this.#acpMode = this.#kiloMode ? 'code' : 'smart_approve';
       }
     } else {
-      this.#acpMode = 'auto';
+      this.#initialCodePreset = 'danger-full-access';
+      this.#acpMode = this.#kiloMode ? 'code' : 'auto';
     }
   }
 
@@ -128,7 +156,8 @@ export class OrcaAcpModelControl {
       }
 
       if (configId === MODE_CONFIG_ID) {
-        if (!ACP_MODES.some((m) => m.value === value)) {
+        const validModes = this.#kiloMode ? KILO_MODES : ACP_MODES;
+        if (!validModes.some((m) => m.value === value)) {
           throw new AcpModelConfigError(`unknown permission mode: ${value}`);
         }
         this.#applyAcpMode(value);
@@ -147,28 +176,49 @@ export class OrcaAcpModelControl {
           throw new AcpModelConfigError(`unknown model option: ${value}`);
         }
         await this.#resolveSelection(selected, signal);
+        this.#useDefaultEffort = false;
         this.model.select(selected);
       } else if (configId === REASONING_CONFIG_ID) {
         if (!value || value.trim().length === 0) {
           throw new AcpModelConfigError(`unknown reasoning effort for ${current.provider}/${current.model}: ${value}`);
         }
         const info = await this.ctx.llm.resolveModelInfo(current.provider, current.model, signal);
-        if (
-          info.reasoning === undefined ||
-          !info.reasoning.efforts.some((e) => String(e.id) === value)
-        ) {
-          throw new AcpModelConfigError(`unknown reasoning effort for ${current.provider}/${current.model}: ${value}`);
+        if (this.#kiloMode && value === 'default') {
+          if (info.reasoning === undefined) {
+            throw new AcpModelConfigError(`unknown reasoning effort for ${current.provider}/${current.model}: ${value}`);
+          }
+          this.#useDefaultEffort = true;
+          this.model.select(
+            await this.#resolveSelection(
+              {
+                provider: current.provider,
+                model: current.model,
+                ...(info.reasoning.defaultEffort !== undefined
+                  ? { reasoningEffort: info.reasoning.defaultEffort }
+                  : {}),
+              },
+              signal,
+            ),
+          );
+        } else {
+          if (
+            info.reasoning === undefined ||
+            !info.reasoning.efforts.some((e) => String(e.id) === value)
+          ) {
+            throw new AcpModelConfigError(`unknown reasoning effort for ${current.provider}/${current.model}: ${value}`);
+          }
+          this.#useDefaultEffort = false;
+          this.model.select(
+            await this.#resolveSelection(
+              {
+                provider: current.provider,
+                model: current.model,
+                reasoningEffort: this.ReasoningEffortId(value),
+              },
+              signal,
+            ),
+          );
         }
-        this.model.select(
-          await this.#resolveSelection(
-            {
-              provider: current.provider,
-              model: current.model,
-              reasoningEffort: this.ReasoningEffortId(value),
-            },
-            signal,
-          ),
-        );
       } else {
         throw new AcpModelConfigError(`unknown session config option: ${configId}`);
       }
@@ -177,12 +227,46 @@ export class OrcaAcpModelControl {
     });
   }
 
+  #formatModelValue(providerId, modelId) {
+    return this.#kiloMode ? `${providerId}/${modelId}` : modelValue(providerId, modelId);
+  }
+
+  #formatModelName(providerId, providerName, modelName) {
+    return this.#kiloMode
+      ? `${providerId}/${modelName}`
+      : formatModelDisplayName(providerId, providerName, modelName);
+  }
+
   #applyAcpMode(mode) {
-    this.#acpMode = mode;
     const presets = this.ctx.get('permissionPresets');
+    if (mode === 'plan') {
+      if (!presets?.catalog()?.options?.some((option) => option.value === 'read-only')) {
+        throw new AcpModelConfigError('Plan mode requires the DSH read-only permission preset');
+      }
+      const previous = presets.current(this.session);
+      try {
+        presets.set(this.session, 'read-only');
+      } catch (error) {
+        // DSH applies a preset through several setters, which may fail partway.
+        try {
+          if (presets.current(this.session) !== previous) presets.set(this.session, previous);
+        } catch (rollbackError) {
+          throw new AcpModelConfigError(
+            `Failed to apply read-only and restore the previous DSH permission preset: ${error}; ${rollbackError}`,
+          );
+        }
+        throw new AcpModelConfigError(`Failed to apply DSH read-only permission preset: ${error}`);
+      }
+      this.#acpMode = mode;
+      return;
+    }
+
+    this.#acpMode = mode;
     if (!presets) return;
     const available = new Set((presets.catalog()?.options ?? []).map((opt) => opt.value));
-    const candidates = ACP_TO_DSH_PRESETS[mode] ?? [];
+    const candidates = this.#kiloMode
+      ? [...new Set([this.#initialCodePreset, 'danger-full-access', 'workspace-write'])]
+      : (ACP_TO_DSH_PRESETS[mode] ?? []);
     for (const candidate of candidates) {
       if (available.has(candidate)) {
         try {
@@ -237,14 +321,14 @@ export class OrcaAcpModelControl {
           const visible = !allowedProviders || allowedProviders.has(provider.id);
           const entries = [];
           for (const model of models) {
-            const value = modelValue(provider.id, model.id);
+            const value = this.#formatModelValue(provider.id, model.id);
             const selection = { provider: provider.id, model: model.id };
             choices.set(value, selection);
             if (visible) {
               visibleValues.add(value);
               entries.push({
                 value,
-                name: formatModelDisplayName(provider.id, provider.name, model.name),
+                name: this.#formatModelName(provider.id, provider.name, model.name),
                 ...(model.description === undefined ? {} : { description: model.description }),
               });
             }
@@ -256,7 +340,7 @@ export class OrcaAcpModelControl {
       }),
     );
 
-    const currentValue = modelValue(resolved.provider, resolved.model);
+    const currentValue = this.#formatModelValue(resolved.provider, resolved.model);
     if (!choices.has(currentValue)) {
       choices.set(currentValue, { provider: resolved.provider, model: resolved.model });
     }
@@ -269,7 +353,7 @@ export class OrcaAcpModelControl {
       }
       group.options.unshift({
         value: currentValue,
-        name: formatModelDisplayName(resolved.provider, group.name, resolved.model),
+        name: this.#formatModelName(resolved.provider, group.name, resolved.model),
       });
       visibleValues.add(currentValue);
     }
@@ -309,18 +393,24 @@ export class OrcaAcpModelControl {
         }));
 
       if (effortOptions.length > 0) {
+        if (this.#kiloMode && !effortOptions.some((o) => o.value === 'default')) {
+          effortOptions.push({ value: 'default', name: 'Default' });
+        }
+
         const resolvedEffort =
           resolved.reasoningEffort === undefined ? undefined : String(resolved.reasoningEffort);
         const defaultEffort =
           info.reasoning.defaultEffort === undefined ? undefined : String(info.reasoning.defaultEffort);
         const currentEffort =
-          resolvedEffort !== undefined && effortOptions.some((o) => o.value === resolvedEffort)
-            ? resolvedEffort
-            : defaultEffort !== undefined && effortOptions.some((o) => o.value === defaultEffort)
-              ? defaultEffort
-              : (effortOptions.find((o) => o.value === 'high')?.value ??
-                effortOptions.find((o) => o.value === 'medium')?.value ??
-                effortOptions[0].value);
+          this.#kiloMode && this.#useDefaultEffort
+            ? 'default'
+            : resolvedEffort !== undefined && effortOptions.some((o) => o.value === resolvedEffort)
+              ? resolvedEffort
+              : defaultEffort !== undefined && effortOptions.some((o) => o.value === defaultEffort)
+                ? defaultEffort
+                : (effortOptions.find((o) => o.value === 'high')?.value ??
+                  effortOptions.find((o) => o.value === 'medium')?.value ??
+                  effortOptions[0].value);
 
         options.push({
           id: REASONING_CONFIG_ID,
@@ -344,7 +434,7 @@ export class OrcaAcpModelControl {
       category: 'mode',
       type: 'select',
       currentValue: this.#acpMode,
-      options: ACP_MODES,
+      options: this.#kiloMode ? KILO_MODES : ACP_MODES,
     };
   }
 

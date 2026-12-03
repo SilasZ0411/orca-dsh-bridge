@@ -4,12 +4,14 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { readPatchMetadata } from './patch-metadata.mjs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   DshBridgePrefs,
   DshBridgeStatus,
   DshDefaultSelection,
   DshLaunchResult,
+  DshLaunchSlot,
   DshLauncherStatus,
   DshModelEntry,
   DshPluginEntry,
@@ -101,17 +103,22 @@ function normalizeDefaultSelection(raw: unknown): DshDefaultSelection | null {
   }
 }
 
+function normalizeLaunchSlot(raw: unknown): DshLaunchSlot {
+  return raw === 'kilo' ? 'kilo' : 'goose'
+}
+
 function readBridgePrefs(prefsPath: string): DshBridgePrefs {
   const raw = safeReadText(prefsPath)
-  if (!raw) return { visibleProviders: null, defaultSelection: null }
+  if (!raw) return { launchSlot: 'goose', visibleProviders: null, defaultSelection: null }
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>
     return {
+      launchSlot: normalizeLaunchSlot(parsed.launchSlot),
       visibleProviders: normalizeVisibleProviders(parsed.visibleProviders),
       defaultSelection: normalizeDefaultSelection(parsed.defaultSelection)
     }
   } catch {
-    return { visibleProviders: null, defaultSelection: null }
+    return { launchSlot: 'goose', visibleProviders: null, defaultSelection: null }
   }
 }
 
@@ -119,6 +126,7 @@ function writeBridgePrefs(prefsPath: string, next: DshBridgePrefs): void {
   mkdirSync(dirname(prefsPath), { recursive: true })
   const payload = {
     version: 1,
+    launchSlot: next.launchSlot,
     visibleProviders: next.visibleProviders,
     defaultSelection: next.defaultSelection
   }
@@ -151,24 +159,6 @@ function parseProfileManifest(manifestPath: string): {
   }
 }
 
-function stripYamlScalar(rawValue: string): string {
-  const stripped = rawValue.replace(/\s+#.*$/, '').trim()
-  return stripped.replace(/^['"]|['"]$/g, '')
-}
-
-function providerDisplayLabel(id: string): string {
-  switch (id) {
-    case 'cpa':
-      return 'CPA'
-    case 'deepseek-account':
-      return 'DeepSeek 内置账号'
-    case 'deepseek-official':
-      return 'DeepSeek API'
-    default:
-      return id
-  }
-}
-
 function cloneBuiltinModels(): DshModelEntry[] {
   return BUILTIN_DEEPSEEK_MODELS.map((entry) => ({
     ...entry,
@@ -178,12 +168,13 @@ function cloneBuiltinModels(): DshModelEntry[] {
 
 function buildProviderCatalog(customProviders: Array<{
   id: string
+  label: string
   baseHost: string
   models: DshModelEntry[]
 }>): DshProviderCatalogEntry[] {
   const catalog: DshProviderCatalogEntry[] = customProviders.map((provider) => ({
     id: provider.id,
-    label: providerDisplayLabel(provider.id),
+    label: provider.label,
     kind:
       provider.id === 'deepseek-account'
         ? 'builtin-account'
@@ -223,177 +214,8 @@ function extractPatchMetadata(patchText: string | null): {
   providers: DshProviderSummary[]
   providerCatalog: DshProviderCatalogEntry[]
 } {
-  if (!patchText) {
-    return {
-      agentPreset: 'standard',
-      defaultModel: 'default',
-      permissionPreset: 'workspace-write',
-      providers: [],
-      providerCatalog: buildProviderCatalog([])
-    }
-  }
-
-  const presetMatch = /selectedDefault:\s*([^\r\n#]+)/.exec(patchText)
-  const agentPreset = presetMatch ? presetMatch[1].trim().replace(/^['"]|['"]$/g, '') : 'standard'
-
-  const permMatch = /defaultPreset:\s*([^\r\n#]+)/.exec(patchText)
-  const permissionPreset = permMatch
-    ? permMatch[1].trim().replace(/^['"]|['"]$/g, '')
-    : 'workspace-write'
-
-  let defaultModel = 'default'
-  const defaultModelSection = /id:\s*agent-default-model[\s\S]*?(?=\n-\s+id:|\s*$)/.exec(patchText)
-  if (defaultModelSection) {
-    const prov = /provider:\s*([^\r\n#]+)/.exec(defaultModelSection[0])?.[1]?.trim()
-    const mod = /model:\s*([^\r\n#]+)/.exec(defaultModelSection[0])?.[1]?.trim()
-    if (prov && mod) {
-      defaultModel = `${prov.replace(/^['"]|['"]$/g, '')} / ${mod.replace(/^['"]|['"]$/g, '')}`
-    }
-  }
-
-  type MutableProvider = { id: string; baseHost: string; models: DshModelEntry[] }
-  const parsedProviders: MutableProvider[] = []
-  const llmSection = /id:\s*llm-pi-ai[\s\S]*?(?=\n-\s+id:|\s*$)/.exec(patchText)
-  if (llmSection) {
-    const lines = llmSection[0].split(/\r?\n/)
-    let providersIndent = -1
-    let providerIndent = -1
-    let modelsIndent = -1
-    let modelItemIndent = -1
-    let effortsIndent = -1
-
-    let currentProvider: MutableProvider | null = null
-    let currentModel: DshModelEntry | null = null
-
-    const flushModel = () => {
-      if (currentProvider && currentModel) {
-        currentProvider.models.push(currentModel)
-      }
-      currentModel = null
-      effortsIndent = -1
-    }
-
-    const flushProvider = () => {
-      flushModel()
-      if (currentProvider) {
-        parsedProviders.push(currentProvider)
-      }
-      currentProvider = null
-      modelsIndent = -1
-      modelItemIndent = -1
-    }
-
-    for (const rawLine of lines) {
-      if (!rawLine.trim() || /^\s*#/.test(rawLine)) continue
-      // Skip any credential or secret fields immediately without parsing values.
-      if (/^\s*(apiKey|apiKeyEnv|token|secret|password|auth)\b/i.test(rawLine)) continue
-
-      const indent = rawLine.match(/^(\s*)/)?.[1].length ?? 0
-      const trimmed = rawLine.trim()
-
-      if (providersIndent < 0) {
-        if (/^providers:\s*$/.test(trimmed)) {
-          providersIndent = indent
-        }
-        continue
-      }
-
-      if (indent <= providersIndent) {
-        flushProvider()
-        providersIndent = -1
-        continue
-      }
-
-      if (providerIndent < 0 || indent === providerIndent) {
-        const provMatch = /^([A-Za-z0-9_.-]+):\s*$/.exec(trimmed)
-        if (provMatch) {
-          providerIndent = indent
-          flushProvider()
-          currentProvider = { id: provMatch[1], baseHost: 'configured', models: [] }
-          continue
-        }
-      }
-
-      if (!currentProvider) continue
-
-      if (modelsIndent >= 0 && indent <= modelsIndent) {
-        flushModel()
-        modelsIndent = -1
-        modelItemIndent = -1
-      }
-
-      if (effortsIndent >= 0 && indent > effortsIndent && currentModel) {
-        const effortMatch = /^([A-Za-z0-9_.-]+)\s*:/.exec(trimmed)
-        if (effortMatch && !currentModel.efforts.includes(effortMatch[1])) {
-          currentModel.efforts.push(effortMatch[1])
-        }
-        continue
-      }
-      effortsIndent = -1
-
-      if (modelsIndent < 0) {
-        const urlMatch = /^baseURL:\s*(.+)$/.exec(trimmed)
-        if (urlMatch) {
-          try {
-            const parsedUrl = new URL(stripYamlScalar(urlMatch[1]))
-            currentProvider.baseHost = parsedUrl.host
-          } catch {
-            currentProvider.baseHost = 'custom'
-          }
-          continue
-        }
-        if (/^models:\s*$/.test(trimmed)) {
-          modelsIndent = indent
-        }
-        continue
-      }
-
-      const idMatch = /^-\s+id:\s*(.+)$/.exec(trimmed)
-      if (idMatch && (modelItemIndent < 0 || indent <= modelItemIndent)) {
-        modelItemIndent = indent
-        flushModel()
-        const id = stripYamlScalar(idMatch[1])
-        if (id) {
-          currentModel = { id, name: id, efforts: [] }
-        }
-        continue
-      }
-
-      if (!currentModel) continue
-
-      const nameMatch = /^name:\s*(.+)$/.exec(trimmed)
-      if (nameMatch) {
-        const parsedName = stripYamlScalar(nameMatch[1])
-        if (parsedName) currentModel.name = parsedName
-        continue
-      }
-
-      const descMatch = /^description:\s*(.+)$/.exec(trimmed)
-      if (descMatch) {
-        const parsedDesc = stripYamlScalar(descMatch[1])
-        if (parsedDesc) currentModel.description = parsedDesc
-        continue
-      }
-
-      const inlineEfforts = /^reasoningEfforts:\s*\{([^}]*)\}\s*$/.exec(trimmed)
-      if (inlineEfforts) {
-        for (const pair of inlineEfforts[1].split(',')) {
-          const key = pair.split(':')[0]?.trim()
-          if (key && !currentModel.efforts.includes(key)) {
-            currentModel.efforts.push(key)
-          }
-        }
-        continue
-      }
-
-      if (/^reasoningEfforts:\s*$/.test(trimmed)) {
-        effortsIndent = indent
-      }
-    }
-
-    flushProvider()
-  }
-
+  const { agentPreset, defaultModel, permissionPreset, providers: parsedProviders } =
+    readPatchMetadata(patchText)
   const providers: DshProviderSummary[] = parsedProviders.map((provider) => ({
     id: provider.id,
     modelCount: provider.models.length,
@@ -560,9 +382,10 @@ async function updateStatusBar(orca: OrcaWorkerApi, status: DshBridgeStatus): Pr
   if (!orca.host.has('statusBar.update')) return
   const ready = Boolean(status.activeProfile && status.launcher.version)
   const label = ready ? `DSH (${status.activeProfile})` : 'DSH (setup)'
+  const slotName = status.prefs.launchSlot === 'kilo' ? 'Kilocode' : 'Goose'
   const tooltip = ready
-    ? `DSH ACP Bridge ready | profile: ${status.activeProfile} | model: ${status.defaultModel}`
-    : 'Configure Goose Custom Command to bin/orca-dsh-acp to enable DSH Native Chat'
+    ? `DSH ACP Bridge ready | slot: ${status.prefs.launchSlot} | profile: ${status.activeProfile} | model: ${status.defaultModel}`
+    : `Configure ${slotName} Custom Command to bin/orca-dsh-acp to enable DSH Native Chat`
   try {
     await orca.host.call('statusBar.update', {
       id: 'dsh-status',
@@ -584,10 +407,11 @@ async function launchDshChat(orca: OrcaWorkerApi, prompt?: string): Promise<DshL
     if (!ws?.workspaceId) {
       return { launched: false, error: 'Focus a workspace in Orca first, then launch DSH Native Chat.' }
     }
+    const prefs = readBridgePrefs(resolveBridgePrefsPath(resolveDshHomeDir()))
     const cleanPrompt = prompt?.trim()
     const launched = await orca.host.call('agent.launch', {
       workspaceId: ws.workspaceId,
-      agent: 'goose',
+      agent: prefs.launchSlot,
       ...(cleanPrompt ? { prompt: cleanPrompt } : {})
     })
     return { launched: true, terminalId: launched.terminalId }
@@ -613,6 +437,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const prefsPath = resolveBridgePrefsPath(resolveDshHomeDir())
     const current = readBridgePrefs(prefsPath)
     const next: DshBridgePrefs = {
+      launchSlot:
+        input && 'launchSlot' in input
+          ? normalizeLaunchSlot(input.launchSlot)
+          : current.launchSlot,
       visibleProviders:
         input && 'visibleProviders' in input
           ? normalizeVisibleProviders(input.visibleProviders)
@@ -663,9 +491,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('launch-dsh-chat', async () => {
+    const slot = readBridgePrefs(resolveBridgePrefsPath(resolveDshHomeDir())).launchSlot
     const res = await launchDshChat(orca)
     return res.launched
-      ? `Launched DSH Native Chat (slot: goose, pane: ${res.terminalId ?? 'opened'})`
+      ? `Launched DSH Native Chat (slot: ${slot}, pane: ${res.terminalId ?? 'opened'})`
       : `Failed to launch DSH Native Chat: ${res.error ?? 'unknown error'}`
   })
 

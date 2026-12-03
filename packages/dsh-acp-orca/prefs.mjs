@@ -12,9 +12,17 @@ export function resolveBridgePrefsPath() {
   return override ? resolve(override) : join(resolveDshHomeDir(), 'orca-bridge-prefs.json');
 }
 
+export function isKiloDialect() {
+  const slot = process.env.ORCA_DSH_SLOT?.trim().toLowerCase();
+  if (slot === 'kilo') return true;
+  if (slot === 'goose') return false;
+  return process.env.KILO_ENABLE_QUESTION_TOOL !== undefined;
+}
+
 function emptyPrefs() {
   return {
     version: 1,
+    launchSlot: 'goose',
     visibleProviders: null,
     defaultSelection: null,
   };
@@ -31,6 +39,8 @@ export function readBridgePrefs() {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return emptyPrefs();
   }
+
+  const launchSlot = parsed.launchSlot === 'kilo' ? 'kilo' : 'goose';
 
   let visibleProviders = null;
   if (Array.isArray(parsed.visibleProviders)) {
@@ -65,6 +75,7 @@ export function readBridgePrefs() {
 
   return {
     version: 1,
+    launchSlot,
     visibleProviders,
     defaultSelection,
   };

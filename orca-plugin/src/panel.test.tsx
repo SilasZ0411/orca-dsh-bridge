@@ -44,6 +44,7 @@ const sampleStatus: DshBridgeStatus = {
     }
   ],
   prefs: {
+    launchSlot: 'goose',
     visibleProviders: null,
     defaultSelection: null
   },
@@ -58,7 +59,7 @@ const sampleStatus: DshBridgeStatus = {
   checkedAt: 1700000000000
 }
 
-test('renders 2-level provider selector, saves prefs, and triggers launch + smoke test', async () => {
+test('renders slot + 2-level provider selector, saves prefs, and triggers launch + smoke test', async () => {
   let launches = 0
   const savedCalls: DshSavePrefsInput[] = []
   let currentStatus: DshBridgeStatus = structuredClone(sampleStatus)
@@ -72,6 +73,10 @@ test('renders 2-level provider selector, saves prefs, and triggers launch + smok
         currentStatus = {
           ...currentStatus,
           prefs: {
+            launchSlot:
+              'launchSlot' in input && input.launchSlot
+                ? input.launchSlot
+                : currentStatus.prefs.launchSlot,
             visibleProviders:
               'visibleProviders' in input
                 ? (input.visibleProviders ?? null)
@@ -100,8 +105,13 @@ test('renders 2-level provider selector, saves prefs, and triggers launch + smok
 
   const view = await mount(panel, { host })
   assert.equal(view.find({ role: 'status' })?.text, 'Ready')
+  assert.equal(view.valueOf({ label: '原生对话槽位 (Orca Slot)' }), 'goose')
   assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'cpa')
   assert.equal(view.valueOf({ label: '模型 (Model)' }), 'kimi-k3')
+
+  await view.select({ label: '原生对话槽位 (Orca Slot)' }, 'kilo')
+  assert.deepEqual(savedCalls.at(-1), { launchSlot: 'kilo' })
+  assert.equal(view.valueOf({ label: '原生对话槽位 (Orca Slot)' }), 'kilo')
 
   await view.select({ label: '供应商 (Provider)' }, 'deepseek-account')
   assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'deepseek-account')
