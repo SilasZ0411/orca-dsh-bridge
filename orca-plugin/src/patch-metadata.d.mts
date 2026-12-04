@@ -1,8 +1,8 @@
-import type { DshModelEntry } from './protocol'
+import type { DshProviderCatalogEntry } from './protocol'
 
 export function readPatchMetadata(text: string | null): {
   agentPreset: string
   defaultModel: string
   permissionPreset: string
-  providers: Array<{ id: string; label: string; baseHost: string; models: DshModelEntry[] }>
+  providers: Array<Pick<DshProviderCatalogEntry, 'id' | 'label' | 'baseHost' | 'models'>>
 }

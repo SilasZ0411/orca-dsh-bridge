@@ -118,12 +118,14 @@ test('reports status, manages bridge prefs, runs smoke test, and launches DSH vi
     const worker = await mountWorker(main, { host })
     const status = await worker.request('dsh.status')
     assert.equal(status.workspaceName, 'demo-repo')
-    assert.equal(status.prefs.launchSlot, 'goose')
+    assert.equal(status.prefs.launchSlot, 'grok')
     assert.equal(typeof status.checkedAt, 'number')
     assert.ok(
       status.providerCatalog.some((p) => p.id === 'deepseek-account') &&
         status.providerCatalog.some((p) => p.id === 'deepseek-official')
     )
+    const launchGrok = await worker.request('dsh.launchChat', { prompt: 'hello grok' })
+    assert.deepEqual(launchGrok, { launched: true, terminalId: 'term-dsh-1' })
 
     const saved = await worker.request('dsh.savePrefs', {
       launchSlot: 'kilo',
@@ -152,7 +154,6 @@ test('reports status, manages bridge prefs, runs smoke test, and launches DSH vi
 
     const launchKilo = await worker.request('dsh.launchChat', { prompt: 'hello kilo' })
     assert.deepEqual(launchKilo, { launched: true, terminalId: 'term-dsh-1' })
-    assert.deepEqual(launched, [{ workspaceId: 'ws-demo', agent: 'kilo', prompt: 'hello kilo' }])
 
     const reset = await worker.request('dsh.savePrefs', {
       launchSlot: 'goose',
@@ -166,6 +167,7 @@ test('reports status, manages bridge prefs, runs smoke test, and launches DSH vi
     const launchGoose = await worker.request('dsh.launchChat', { prompt: 'hello dsh' })
     assert.deepEqual(launchGoose, { launched: true, terminalId: 'term-dsh-1' })
     assert.deepEqual(launched, [
+      { workspaceId: 'ws-demo', agent: 'grok', prompt: 'hello grok' },
       { workspaceId: 'ws-demo', agent: 'kilo', prompt: 'hello kilo' },
       { workspaceId: 'ws-demo', agent: 'goose', prompt: 'hello dsh' }
     ])

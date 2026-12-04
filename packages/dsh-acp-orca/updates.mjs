@@ -109,6 +109,7 @@ export function toolCallUpdate(event) {
     rawInput,
     ...(locations ? { locations } : {}),
     _meta: {
+      'x.ai/tool': { name },
       goose: {
         toolCall: {
           toolName: name,

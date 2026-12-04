@@ -16,6 +16,7 @@ export interface DshModelEntry {
   efforts: string[]
   defaultEffort?: string
   description?: string
+  contextWindow?: number
 }
 
 export interface DshProviderCatalogEntry {
@@ -26,7 +27,7 @@ export interface DshProviderCatalogEntry {
   models: DshModelEntry[]
 }
 
-export type DshLaunchSlot = 'kilo' | 'goose'
+export type DshLaunchSlot = 'grok' | 'kilo' | 'goose'
 
 export interface DshDefaultSelection {
   provider: string

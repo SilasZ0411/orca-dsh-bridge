@@ -104,6 +104,11 @@ export class OrcaAcpSession {
     return this.#modelControl.options(signal);
   }
 
+  sessionSnapshot(signal) {
+    this.#assertActive();
+    return this.#modelControl.sessionSnapshot(signal);
+  }
+
   async setConfig(configId, value, signal) {
     this.#assertActive();
     const configOptions = await this.#modelControl.set(configId, value, signal);

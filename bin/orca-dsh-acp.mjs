@@ -31,13 +31,14 @@ if (args.includes('--help') || args.includes('-h')) {
       '',
       'Usage:',
       '  orca-dsh-acp --version          Print advertised ACP adapter version',
-      '  orca-dsh-acp models [--verbose] List available models in Kilo/OpenCode format',
+      '  orca-dsh-acp models [--verbose] List models for Grok (Kilo/OpenCode format with --verbose)',
+      '  orca-dsh-acp agent [--always-approve] stdio  Start the Grok ACP slot',
       '  orca-dsh-acp acp                Start DSH ACP JSON-RPC stdio server',
       '',
       'Environment variables:',
       '  ORCA_DSH_PROFILE       Override DSH profile (default: auto-detect desktop -> dsh-tui -> web -> acp)',
       '  ORCA_DSH_PROVIDERS     Comma-separated provider IDs to expose (e.g. cpa)',
-      '  ORCA_DSH_SLOT          Force ACP dialect: kilo | goose (auto-detected under Orca)',
+      '  ORCA_DSH_SLOT=grok|kilo|goose  Force the ACP dialect (auto-detected under Orca)',
       '  ORCA_DSH_INSTALL_DIR   Override @deepseek-ai/dsh package directory',
       '  ORCA_DSH_ACP_DEBUG=1   Print extra diagnostics to stderr',
     ].join('\n') + '\n',
@@ -45,15 +46,15 @@ if (args.includes('--help') || args.includes('-h')) {
 }
 
 if (args[0] === 'models') {
-  const { formatKiloModelsVerbose, loadProfileModelCatalog } = await import(
+  const { formatGrokModelsList, formatKiloModelsVerbose, loadProfileModelCatalog } = await import(
     pathToFileURL(join(projectRoot, 'packages', 'dsh-acp-orca', 'catalog.mjs')).href
   );
   const catalog = loadProfileModelCatalog();
   if (args.includes('--verbose')) {
     await writeStdoutAndExit(formatKiloModelsVerbose(catalog));
   }
-  const lines = catalog.flatMap((provider) => provider.models.map((model) => `${provider.id}/${model.id}`));
-  await writeStdoutAndExit(lines.length > 0 ? `${lines.join('\n')}\n` : '');
+  const { readBridgePrefs } = await import('../packages/dsh-acp-orca/prefs.mjs');
+  await writeStdoutAndExit(formatGrokModelsList(catalog, readBridgePrefs()));
 }
 
 function isValidDshDir(dir) {
@@ -119,6 +120,12 @@ const child = spawn(
       ...process.env,
       ORCA_DSH_INSTALL_DIR: dshInstallDir,
       ORCA_DSH_OVERLAY_PATH: overlayPath,
+      ...(args[0] === 'agent' ? {
+        ORCA_DSH_INVOCATION_SLOT: 'grok',
+        ...(process.env.ORCA_DSH_ALWAYS_APPROVE === undefined
+          ? { ORCA_DSH_ALWAYS_APPROVE: args.includes('--always-approve') ? '1' : '0' }
+          : {}),
+      } : {}),
     },
   },
 );

@@ -44,7 +44,7 @@ const sampleStatus: DshBridgeStatus = {
     }
   ],
   prefs: {
-    launchSlot: 'goose',
+    launchSlot: 'grok',
     visibleProviders: null,
     defaultSelection: null
   },
@@ -105,13 +105,22 @@ test('renders slot + 2-level provider selector, saves prefs, and triggers launch
 
   const view = await mount(panel, { host })
   assert.equal(view.find({ role: 'status' })?.text, 'Ready')
-  assert.equal(view.valueOf({ label: '原生对话槽位 (Orca Slot)' }), 'goose')
+  const slotSelect = { label: '原生对话槽位 (Orca Slot)' }
+  assert.equal(view.valueOf(slotSelect), 'grok')
+  assert.deepEqual(view.find(slotSelect)?.props.options, [
+    { value: 'grok', label: 'Grok（推荐：单槽位全能，原生下拉框可选全模型推理强度且支持编排指定 --model/--effort）' },
+    { value: 'kilo', label: 'Kilocode（兼容模式）' },
+    { value: 'goose', label: 'Goose（兼容模式）' }
+  ])
+  assert.ok(view.find({ text: 'Open Orca Settings → Agents → Grok → Custom Command and point it to:' }))
   assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'cpa')
   assert.equal(view.valueOf({ label: '模型 (Model)' }), 'kimi-k3')
 
-  await view.select({ label: '原生对话槽位 (Orca Slot)' }, 'kilo')
-  assert.deepEqual(savedCalls.at(-1), { launchSlot: 'kilo' })
-  assert.equal(view.valueOf({ label: '原生对话槽位 (Orca Slot)' }), 'kilo')
+  for (const launchSlot of ['kilo', 'goose', 'grok']) {
+    await view.select(slotSelect, launchSlot)
+    assert.deepEqual(savedCalls.at(-1), { launchSlot })
+    assert.equal(view.valueOf(slotSelect), launchSlot)
+  }
 
   await view.select({ label: '供应商 (Provider)' }, 'deepseek-account')
   assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'deepseek-account')

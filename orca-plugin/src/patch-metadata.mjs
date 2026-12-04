@@ -326,12 +326,17 @@ function modelMetadata(models, reasoning) {
     const efforts = Object.keys(mapping(model.reasoningEfforts) ?? {});
     const description = string(model.description) ? model.description : undefined;
     const defaultEffort = string(model.defaultEffort) ?? string(model.reasoning) ?? reasoning;
+    const rawContextWindow = model.contextWindow;
+    const contextWindow = typeof rawContextWindow === 'string' && /^\d+$/.test(rawContextWindow)
+      ? Number(rawContextWindow)
+      : rawContextWindow;
     return [{
       id,
       name: string(model.name) ?? id,
       efforts,
       ...(description ? { description } : {}),
       ...(efforts.includes(defaultEffort) ? { defaultEffort } : {}),
+      ...(Number.isSafeInteger(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
     }];
   });
 }

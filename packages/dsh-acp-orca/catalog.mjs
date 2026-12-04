@@ -52,7 +52,13 @@ export function parsePatchProviders(patchText) {
   return readPatchMetadata(patchText).providers;
 }
 
-function providerSortRank(providerId, preferredProviderId) {
+export function formatModelDisplayName(providerId, providerName, modelName) {
+  const badges = { cpa: 'CPA', 'deepseek-account': 'DeepSeek 账号', 'deepseek-official': 'DeepSeek API' };
+  const badge = Object.hasOwn(badges, providerId) ? badges[providerId] : providerName?.trim() || providerId;
+  return modelName.startsWith(`[${badge}] `) ? modelName : `[${badge}] ${modelName}`;
+}
+
+export function providerSortRank(providerId, preferredProviderId) {
   if (preferredProviderId && providerId === preferredProviderId) return 0;
   if (providerId === 'cpa') return 1;
   if (providerId === 'deepseek-account') return 2;
@@ -147,4 +153,42 @@ export function formatKiloModelsVerbose(catalog) {
     }
   }
   return chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
+}
+
+export function formatGrokModelsList(catalog, prefs) {
+  const selection = prefs?.defaultSelection;
+  const defaultId = selection?.provider && selection.model ? `${selection.provider}/${selection.model}` : undefined;
+  const lines = ['Available models:'];
+  for (const provider of catalog) {
+    for (const model of provider.models) {
+      const id = `${provider.id}/${model.id}`;
+      lines.push(id === defaultId ? `* ${id} (default)` : `- ${id}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function buildGrokModelStateFromCatalog(catalog, currentModelId) {
+  const availableModels = catalog.flatMap((provider) => provider.models.map((model) => {
+    const efforts = orderEffortsForKilo(model.efforts, model.defaultEffort);
+    const [defaultEffort] = efforts;
+    const reasoningEfforts = efforts.map((id) => ({
+      value: id,
+      label: id,
+      ...(id === defaultEffort ? { default: true } : {}),
+    }));
+    return {
+      modelId: `${provider.id}/${model.id}`,
+      name: formatModelDisplayName(provider.id, provider.label, model.name),
+      ...(model.description ? { description: model.description } : {}),
+      _meta: {
+        supportsReasoningEffort: efforts.length > 0,
+        ...(defaultEffort ? { reasoningEffort: defaultEffort, reasoningEfforts } : {}),
+        ...(model.contextWindow ? { totalContextTokens: model.contextWindow } : {}),
+      },
+    };
+  }));
+  if (availableModels.length === 0) return undefined;
+  const current = availableModels.find((model) => model.modelId === currentModelId) ?? availableModels[0];
+  return { currentModelId: current.modelId, availableModels };
 }

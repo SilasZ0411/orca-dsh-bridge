@@ -40,6 +40,8 @@ const selectedModelAtom = atom<string>('')
 const selectedEffortAtom = atom<string>('')
 const feedbackAtom = atom<{ tone: 'success' | 'danger' | 'neutral'; text: string } | null>(null)
 
+const SLOT_NAMES: Record<DshLaunchSlot, string> = { grok: 'Grok', kilo: 'Kilocode', goose: 'Goose' }
+
 const EFFORT_LABELS: Record<string, string> = {
   off: 'Off (关闭)',
   none: 'None (无)',
@@ -370,17 +372,13 @@ export default function Panel() {
               value={status.prefs.launchSlot}
               disabled={busy}
               options={[
-                { value: 'kilo', label: 'Kilocode（推荐：原生下拉框全模型可选推理强度）' },
+                { value: 'grok', label: 'Grok（推荐：单槽位全能，原生下拉框可选全模型推理强度且支持编排指定 --model/--effort）' },
+                { value: 'kilo', label: 'Kilocode（兼容模式）' },
                 { value: 'goose', label: 'Goose（兼容模式）' }
               ]}
               onChange={(value) => {
-                const slot: DshLaunchSlot = value === 'kilo' ? 'kilo' : 'goose'
-                void savePrefs(
-                  { launchSlot: slot },
-                  slot === 'kilo'
-                    ? '已将启动槽位切换为 Kilocode：请确保 Orca Settings → Agents → Kilocode → Custom Command 也指向启动器路径，即可在原生下拉框直接为所有模型选推理强度'
-                    : '已将启动槽位切换为 Goose（兼容模式）'
-                )
+                if (value !== 'grok' && value !== 'kilo' && value !== 'goose') return
+                void savePrefs({ launchSlot: value }, `已将启动槽位切换为 ${SLOT_NAMES[value]}`)
               }}
             />
 
@@ -568,11 +566,12 @@ export default function Panel() {
       <Callout tone="accent" title="One-Time Orca Native Chat Binding" icon="settings">
         <Stack gap="xs">
           <Text size="xs">
-            {status.prefs.launchSlot === 'kilo'
-              ? 'Open Orca Settings → Agents → Kilocode → Custom Command and point it to:'
-              : 'Open Orca Settings → Agents → Goose → Custom Command (建议切换到 Kilocode 槽位以在原生下拉框为所有模型选择推理强度) and point it to:'}
+            {`Open Orca Settings → Agents → ${SLOT_NAMES[status.prefs.launchSlot]} → Custom Command and point it to:`}
           </Text>
           <Code block>{status.launcher.displayPath}</Code>
+          {status.prefs.launchSlot === 'grok' && (
+            <Text size="xs">Grok 绑定成功后，可以清除原先为 DSH 设置的 Goose 和 Kilocode Custom Command。</Text>
+          )}
         </Stack>
       </Callout>
     </Stack>

@@ -104,12 +104,12 @@ function normalizeDefaultSelection(raw: unknown): DshDefaultSelection | null {
 }
 
 function normalizeLaunchSlot(raw: unknown): DshLaunchSlot {
-  return raw === 'kilo' ? 'kilo' : 'goose'
+  return raw === 'kilo' || raw === 'goose' ? raw : 'grok'
 }
 
 function readBridgePrefs(prefsPath: string): DshBridgePrefs {
   const raw = safeReadText(prefsPath)
-  if (!raw) return { launchSlot: 'goose', visibleProviders: null, defaultSelection: null }
+  if (!raw) return { launchSlot: 'grok', visibleProviders: null, defaultSelection: null }
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>
     return {
@@ -118,7 +118,7 @@ function readBridgePrefs(prefsPath: string): DshBridgePrefs {
       defaultSelection: normalizeDefaultSelection(parsed.defaultSelection)
     }
   } catch {
-    return { launchSlot: 'goose', visibleProviders: null, defaultSelection: null }
+    return { launchSlot: 'grok', visibleProviders: null, defaultSelection: null }
   }
 }
 
@@ -382,7 +382,8 @@ async function updateStatusBar(orca: OrcaWorkerApi, status: DshBridgeStatus): Pr
   if (!orca.host.has('statusBar.update')) return
   const ready = Boolean(status.activeProfile && status.launcher.version)
   const label = ready ? `DSH (${status.activeProfile})` : 'DSH (setup)'
-  const slotName = status.prefs.launchSlot === 'kilo' ? 'Kilocode' : 'Goose'
+  const slotNames = { grok: 'Grok', kilo: 'Kilocode', goose: 'Goose' }
+  const slotName = slotNames[status.prefs.launchSlot]
   const tooltip = ready
     ? `DSH ACP Bridge ready | slot: ${status.prefs.launchSlot} | profile: ${status.activeProfile} | model: ${status.defaultModel}`
     : `Configure ${slotName} Custom Command to bin/orca-dsh-acp to enable DSH Native Chat`

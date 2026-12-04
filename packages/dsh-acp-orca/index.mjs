@@ -4,11 +4,12 @@ import { realpath, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 
+import { buildGrokModelStateFromCatalog, loadProfileModelCatalog } from './catalog.mjs';
 import { supportsAcpImagePrompts } from './content.mjs';
 import { loadDshDeps } from './dsh-deps.mjs';
 import { AcpMcpConfigError } from './mcp.mjs';
-import { AcpModelConfigError, shouldAutoApproveAcpPermission } from './model-control.mjs';
-import { readBridgePrefs, resolveBridgePrefsPath } from './prefs.mjs';
+import { AcpModelConfigError, buildGrokModelState, shouldAutoApproveAcpPermission } from './model-control.mjs';
+import { isGrokDialect, readBridgePrefs, resolveBridgePrefsPath } from './prefs.mjs';
 import { createStartupReadyGate } from './readiness.mjs';
 import { OrcaAcpSession } from './session.mjs';
 
@@ -267,7 +268,8 @@ export function apply(ctx) {
       if (replay) {
         await existing.replayHistory();
       }
-      return { configOptions: await existing.configOptions(signal) };
+      const { configOptions, models } = await existing.sessionSnapshot(signal);
+      return { configOptions, ...(models ? { models } : {}) };
     }
 
     if (activating.has(sessionId) || ctx.sessions.get(sessionId) !== undefined) {
@@ -315,7 +317,8 @@ export function apply(ctx) {
         if (replay) {
           await record.replayHistory();
         }
-        return { configOptions: await record.configOptions(signal) };
+        const { configOptions, models } = await record.sessionSnapshot(signal);
+        return { configOptions, ...(models ? { models } : {}) };
       } catch (error) {
         sessions.delete(sessionId);
         await record.close('session/resume option discovery failed');
@@ -333,6 +336,12 @@ export function apply(ctx) {
       assertOpen();
       const route = await resolvePreferredSelection(ctx, deps, signal);
       imagePromptEnabled = await supportsAcpImagePrompts(ctx, route.provider, route.model);
+      const modelState = isGrokDialect()
+        ? (await buildGrokModelState(ctx, route, signal)) ?? buildGrokModelStateFromCatalog(
+          loadProfileModelCatalog(),
+          route.provider && route.model ? `${route.provider}/${route.model}` : undefined,
+        )
+        : undefined;
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: { name: 'deepseek-harness-orca-acp', version: '0.1.0' },
@@ -343,6 +352,7 @@ export function apply(ctx) {
           sessionCapabilities: { close: {}, list: {}, resume: {}, delete: {} },
         },
         authMethods: [],
+        ...(modelState ? { _meta: { modelState } } : {}),
       };
     },
 
@@ -386,11 +396,11 @@ export function apply(ctx) {
 
       sessions.set(sessionId, record);
       try {
-        const configOptions = await record.configOptions(signal);
+        const { configOptions, models } = await record.sessionSnapshot(signal);
         assertOpen();
         await ctx.sessions.flush(record.agent.session);
         assertOpen();
-        return { sessionId, configOptions };
+        return { sessionId, configOptions, ...(models ? { models } : {}) };
       } catch (error) {
         sessions.delete(sessionId);
         await record.close('session/new activation failed');

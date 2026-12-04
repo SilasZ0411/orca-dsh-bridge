@@ -4,13 +4,13 @@ import { getEventListeners } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { turnEndToStopReason } from '../packages/dsh-acp-orca/content.mjs';
-import { parsePatchProviders } from '../packages/dsh-acp-orca/catalog.mjs';
+import { buildGrokModelStateFromCatalog, parsePatchProviders } from '../packages/dsh-acp-orca/catalog.mjs';
 import { AcpMcpConfigError, mountAcpMcpServers } from '../packages/dsh-acp-orca/mcp.mjs';
-import { AcpModelConfigError, OrcaAcpModelControl, shouldAutoApproveAcpPermission } from '../packages/dsh-acp-orca/model-control.mjs';
-import { isKiloDialect } from '../packages/dsh-acp-orca/prefs.mjs';
+import { AcpModelConfigError, buildGrokModelState, OrcaAcpModelControl, shouldAutoApproveAcpPermission } from '../packages/dsh-acp-orca/model-control.mjs';
+import { isGrokDialect, isKiloDialect, readBridgePrefs, resolveAcpDialect } from '../packages/dsh-acp-orca/prefs.mjs';
 import { createStartupReadyGate } from '../packages/dsh-acp-orca/readiness.mjs';
 import { withAcpTestClient } from './verify-acp-e2e.mjs';
 import {
@@ -30,6 +30,51 @@ async function testLauncherVersion() {
     timeout: 10000,
   }).trim();
   assert.equal(version, '1.42.0');
+}
+
+function testGrokLauncherInvocation() {
+  const installDir = mkdtempSync(join(tmpdir(), 'orca-dsh-launcher-'));
+  try {
+    mkdirSync(join(installDir, 'lib'));
+    writeFileSync(join(installDir, 'package.json'), '{}');
+    writeFileSync(join(installDir, 'lib', 'profile-boot.js'), '');
+    const probePath = join(installDir, 'probe.mjs');
+    writeFileSync(probePath, `import { basename } from 'node:path';
+if (process.argv[1] && basename(process.argv[1]) === 'dsh-acp-runner.mjs') {
+  const observed = {
+    guarded: process.execArgv.some((arg) => arg.endsWith('/stdout-guard.mjs')),
+    invocation: process.env.ORCA_DSH_INVOCATION_SLOT,
+    slot: process.env.ORCA_DSH_SLOT,
+    alwaysApprove: process.env.ORCA_DSH_ALWAYS_APPROVE,
+  };
+  await new Promise((resolve) => process.stdout.write(JSON.stringify(observed), resolve));
+  process.exit(0);
+}
+`);
+    const baseEnv = {
+      ...process.env,
+      NODE_OPTIONS: `--import=${pathToFileURL(probePath).href}`,
+      ORCA_DSH_INSTALL_DIR: installDir,
+    };
+    for (const key of ['ORCA_DSH_INVOCATION_SLOT', 'ORCA_DSH_SLOT', 'ORCA_DSH_ALWAYS_APPROVE']) delete baseEnv[key];
+    const launch = (args, env = {}) => JSON.parse(execFileSync(
+      process.execPath, [join(projectRoot, 'bin', 'orca-dsh-acp.mjs'), ...args], {
+        encoding: 'utf8', timeout: 10000, env: { ...baseEnv, ...env },
+      },
+    ));
+    assert.deepEqual(launch(['agent', '--plugin-dir', 'example', 'stdio']), {
+      guarded: true, invocation: 'grok', alwaysApprove: '0',
+    });
+    assert.deepEqual(launch(['agent', '--always-approve', 'stdio']), {
+      guarded: true, invocation: 'grok', alwaysApprove: '1',
+    });
+    assert.deepEqual(launch(['agent', '--always-approve', 'stdio'], {
+      ORCA_DSH_SLOT: 'kilo', ORCA_DSH_ALWAYS_APPROVE: '0',
+    }), { guarded: true, invocation: 'grok', slot: 'kilo', alwaysApprove: '0' });
+    assert.deepEqual(launch(['acp']), { guarded: true });
+  } finally {
+    rmSync(installDir, { recursive: true, force: true });
+  }
 }
 
 async function testToolClassificationAndUpdates() {
@@ -52,6 +97,7 @@ async function testToolClassificationAndUpdates() {
   assert.equal(call.sessionUpdate, 'tool_call');
   assert.equal(call.kind, 'read');
   assert.equal(call._meta.goose.toolCall.toolName, 'read');
+  assert.equal(call._meta['x.ai/tool'].name, 'read');
   assert.deepEqual(call.locations, [{ path: '/workspace/package.json', line: 10 }]);
 
   const result = await toolResultUpdate(
@@ -398,6 +444,7 @@ async function testKiloModelsVerboseCli() {
       env: {
         ...process.env,
         DSH_HOME: dshHome,
+        ORCA_DSH_PROFILE: 'desktop',
         ORCA_DSH_PREFS_PATH: prefsFile,
         ORCA_DSH_PROVIDERS: '',
       },
@@ -432,6 +479,7 @@ async function testKiloModelsVerboseCli() {
         env: {
           ...process.env,
           DSH_HOME: dshHome,
+          ORCA_DSH_PROFILE: 'desktop',
           ORCA_DSH_PREFS_PATH: prefsFile,
           ORCA_DSH_PROVIDERS: 'deepseek-account',
         },
@@ -442,6 +490,230 @@ async function testKiloModelsVerboseCli() {
     assert.ok(parsedFiltered.every((e) => e.id.startsWith('deepseek-account/')));
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function parseGrokModelsLikeOrca(output) {
+  const [header, ...rows] = output.trimEnd().split(/\r?\n/);
+  assert.equal(header, 'Available models:');
+  return rows.map((row) => {
+    const match = /^(?:\* (\S+) \(default\)|- (\S+))$/.exec(row);
+    assert.ok(match, `unrecognized Grok model row: ${row}`);
+    return { id: match[1] ?? match[2], isDefault: match[1] !== undefined };
+  });
+}
+
+function testGrokModelsCli() {
+  const dshHome = mkdtempSync(join(tmpdir(), 'orca-dsh-grok-models-'));
+  const prefsPath = join(dshHome, 'prefs.json');
+  const oldPrefsPath = process.env.ORCA_DSH_PREFS_PATH;
+  try {
+    const profileDir = join(dshHome, 'profiles', 'acp');
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), [
+      'id: llm-pi-ai',
+      'config:',
+      '  providers:',
+      '    cpa:',
+      '      models: [{id: first}, {id: second}]',
+    ].join('\n'));
+    const listModels = (providers = 'cpa') => execFileSync(
+      process.execPath, [join(projectRoot, 'bin', 'orca-dsh-acp.mjs'), 'models'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env: {
+          ...process.env,
+          DSH_HOME: dshHome,
+          ORCA_DSH_PROFILE: 'acp',
+          ORCA_DSH_PREFS_PATH: prefsPath,
+          ORCA_DSH_PROVIDERS: providers,
+        },
+      },
+    );
+    process.env.ORCA_DSH_PREFS_PATH = prefsPath;
+    assert.equal(readBridgePrefs().launchSlot, 'grok');
+    assert.equal(listModels(), 'Available models:\n- cpa/first\n- cpa/second\n');
+
+    writeFileSync(prefsPath, JSON.stringify({
+      launchSlot: 'invalid',
+      defaultSelection: { provider: 'cpa', model: 'second' },
+    }));
+    assert.equal(readBridgePrefs().launchSlot, 'grok');
+    const output = listModels();
+    assert.equal(output, 'Available models:\n- cpa/first\n* cpa/second (default)\n');
+    assert.deepEqual(parseGrokModelsLikeOrca(output), [
+      { id: 'cpa/first', isDefault: false },
+      { id: 'cpa/second', isDefault: true },
+    ]);
+    assert.ok(parseGrokModelsLikeOrca(listModels('deepseek-official')).every((model) => !model.isDefault));
+    assert.equal(listModels('unknown'), 'Available models:\n');
+
+    for (const launchSlot of ['grok', 'kilo', 'goose']) {
+      writeFileSync(prefsPath, JSON.stringify({ launchSlot }));
+      assert.equal(readBridgePrefs().launchSlot, launchSlot);
+    }
+  } finally {
+    setTestEnv('ORCA_DSH_PREFS_PATH', oldPrefsPath);
+    rmSync(dshHome, { recursive: true, force: true });
+  }
+}
+
+function testGrokCatalogMetadata() {
+  const catalog = parsePatchProviders(`id: llm-pi-ai
+config:
+  providers:
+    cpa:
+      models:
+      - {id: integer, contextWindow: 65536, reasoningEfforts: {low: low, high: high}, description: Example model}
+      - {id: numeric-string, contextWindow: '128000'}
+      - {id: fraction, contextWindow: 1.5}
+      - {id: negative, contextWindow: -1024}
+      - {id: zero, contextWindow: 0}
+      - {id: unsafe, contextWindow: 9007199254740992}
+      - {id: other-string, contextWindow: '1e6'}
+      - {id: spaced-string, contextWindow: ' 64 '}
+      - {id: missing}
+`);
+  assert.deepEqual(catalog[0].models.filter((model) => 'contextWindow' in model).map(({ id, contextWindow }) =>
+    [id, contextWindow]), [['integer', 65536], ['numeric-string', 128000]]);
+  const state = buildGrokModelStateFromCatalog(catalog, 'cpa/numeric-string');
+  assert.equal(state.currentModelId, 'cpa/numeric-string');
+  assert.deepEqual(state.availableModels[0], {
+    modelId: 'cpa/integer', name: '[CPA] integer', description: 'Example model',
+    _meta: {
+      supportsReasoningEffort: true,
+      reasoningEffort: 'high',
+      reasoningEfforts: [{value: 'high', label: 'high', default: true}, {value: 'low', label: 'low'}],
+      totalContextTokens: 65536,
+    },
+  });
+  assert.deepEqual(state.availableModels[1]._meta, { supportsReasoningEffort: false, totalContextTokens: 128000 });
+  assert.equal(buildGrokModelStateFromCatalog(catalog, 'missing/current').currentModelId, 'cpa/integer');
+  assert.equal(buildGrokModelStateFromCatalog([], undefined), undefined);
+}
+
+async function testGrokDialectModelControl() {
+  let selection = { provider: 'cpa', model: 'glm-5.3' };
+  const select = (next) => { selection = next; };
+  const llm = {
+    listProviders: () => [
+      { id: 'deepseek-official', name: 'DeepSeek' },
+      { id: 'deepseek-account', name: 'DeepSeek Account' },
+      { id: 'cpa', name: 'Proxy' },
+    ],
+    listModels: async (provider) => ({
+      cpa: [{ id: 'glm-5.3', name: 'GLM-5.3', description: 'CPA model' }, { id: 'step-5', name: 'step-5' }],
+      'deepseek-account': [{ id: 'example', name: 'Example' }],
+      'deepseek-official': [{ id: 'plain', name: 'Plain' }, { id: 'unavailable', name: 'Unavailable' }],
+    })[provider],
+    resolveCallConfig: async (route) => ({ ...route }),
+    resolveModelInfo: async (_provider, model) => {
+      if (model === 'unavailable') throw new Error('model info unavailable');
+      return {
+        context: { contextWindow: model === 'glm-5.3' ? 200000 : 1.5 },
+        reasoning: {
+          defaultEffort: model === 'example' ? 'max' : 'missing',
+          efforts: {
+            'glm-5.3': [{ id: 'max', name: 'Max', description: 'Extended reasoning' }],
+            'step-5': [{ id: ' ', name: 'Blank' }, { id: ' medium ', name: 'Medium' }, { id: 'high', name: 'High' }],
+            example: [{ id: 'max', name: 'Max' }, { id: 'xhigh', name: 'Extra high' }],
+            plain: [],
+          }[model],
+        },
+      };
+    },
+  };
+  const ctx = { get: () => undefined, llm };
+  const model = { current: () => selection, select };
+  const ctrl = new OrcaAcpModelControl(ctx, {}, model, (value) => value, { dialect: 'grok' });
+  const keys = ['ORCA_DSH_PREFS_PATH', 'ORCA_DSH_PROVIDERS'];
+  const previous = keys.map((key) => process.env[key]);
+  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-dsh-grok-unit-'));
+  const prefsPath = join(tmpDir, 'prefs.json');
+  try {
+    process.env.ORCA_DSH_PREFS_PATH = prefsPath;
+    delete process.env.ORCA_DSH_PROVIDERS;
+    const { configOptions, models } = await ctrl.sessionSnapshot();
+    const modelOption = configOptions.find((option) => option.id === 'model');
+    assert.equal(modelOption.currentValue, 'cpa/glm-5.3');
+    assert.deepEqual(modelOption.options.flatMap((group) => group.options).map(({ value, name }) => [value, name]), [
+      ['cpa/glm-5.3', '[CPA] GLM-5.3'], ['cpa/step-5', '[CPA] step-5'],
+      ['deepseek-account/example', '[DeepSeek 账号] Example'],
+      ['deepseek-official/plain', '[DeepSeek API] Plain'], ['deepseek-official/unavailable', '[DeepSeek API] Unavailable'],
+    ]);
+    assert.equal(models.currentModelId, 'cpa/glm-5.3');
+    assert.deepEqual(models.availableModels[0], {
+      modelId: 'cpa/glm-5.3', name: '[CPA] GLM-5.3', description: 'CPA model',
+      _meta: {
+        supportsReasoningEffort: true,
+        reasoningEffort: 'max',
+        reasoningEfforts: [{ value: 'max', label: 'Max', description: 'Extended reasoning', default: true }],
+        totalContextTokens: 200000,
+      },
+    });
+    assert.deepEqual(models.availableModels[1]._meta, {
+      supportsReasoningEffort: true,
+      reasoningEffort: 'high',
+      reasoningEfforts: [{ value: 'medium', label: 'Medium' }, { value: 'high', label: 'High', default: true }],
+    });
+    assert.deepEqual(models.availableModels[2]._meta.reasoningEfforts, [
+      { value: 'max', label: 'Max', default: true }, { value: 'xhigh', label: 'Extra high' },
+    ]);
+    assert.deepEqual(models.availableModels.slice(3).map((entry) => entry._meta), [
+      { supportsReasoningEffort: false }, { supportsReasoningEffort: false },
+    ]);
+    const goose = new OrcaAcpModelControl(ctx, {}, model, (value) => value, { kiloMode: false });
+    assert.equal((await goose.sessionSnapshot()).models, undefined);
+    await ctrl.set('reasoning_effort', 'xhigh');
+    assert.equal(selection.reasoningEffort, 'max');
+    for (const invalid of ['', ' ', 'bogus', 'default']) {
+      await assert.rejects(ctrl.set('reasoning_effort', invalid), AcpModelConfigError);
+    }
+    await ctrl.set('model', 'cpa/step-5');
+    await assert.rejects(ctrl.set('reasoning_effort', 'xhigh'), AcpModelConfigError);
+    await ctrl.set('model', 'deepseek-account/example');
+    await ctrl.set('reasoning_effort', 'xhigh');
+    assert.equal(selection.reasoningEffort, 'xhigh');
+
+    select({ provider: 'cpa', model: 'glm-5.3' });
+    writeFileSync(prefsPath, JSON.stringify({ visibleProviders: ['deepseek-account'] }));
+    const filtered = (await ctrl.sessionSnapshot()).models;
+    assert.equal(filtered.currentModelId, 'cpa/glm-5.3');
+    assert.deepEqual(filtered.availableModels.map((entry) => entry.modelId), ['cpa/glm-5.3', 'deepseek-account/example']);
+    assert.equal((await buildGrokModelState(ctx, { provider: 'unknown', model: 'unavailable' })).currentModelId,
+      'deepseek-account/example');
+    assert.equal(await buildGrokModelState({ llm: { listProviders: () => [] } }, {}), undefined);
+  } finally {
+    keys.forEach((key, index) => setTestEnv(key, previous[index]));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function testGrokInitialPermissionModes() {
+  const previous = process.env.ORCA_DSH_ALWAYS_APPROVE;
+  try {
+    for (const [env, before, choices, after, mode, approvals] of [
+      ['1', 'read-only', ['read-only', 'danger-full-access'], 'danger-full-access', 'auto', true],
+      ['1', 'read-only', ['read-only'], 'read-only', 'auto', true],
+      ['0', 'danger-full-access', ['read-only', 'workspace-write'], 'workspace-write', 'approve', false],
+      ['0', 'auto', ['read-only'], 'read-only', 'approve', false],
+      ['0', 'workspace-write', ['read-only', 'workspace-write'], 'workspace-write', 'approve', false],
+      [undefined, 'workspace-write', ['workspace-write'], 'workspace-write', 'smart_approve', false],
+    ]) {
+      setTestEnv('ORCA_DSH_ALWAYS_APPROVE', env);
+      let preset = before;
+      const presets = {
+        current: () => preset,
+        catalog: () => ({ options: choices.map((value) => ({ value })) }),
+        set: (_session, value) => { preset = value; },
+      };
+      const ctrl = new OrcaAcpModelControl({ get: () => presets }, {}, {}, (value) => value, { dialect: 'grok' });
+      assert.equal(preset, after);
+      assert.equal(ctrl.currentAcpMode, mode);
+      assert.equal(shouldAutoApproveAcpPermission(ctrl.currentAcpMode, presets.current), approvals);
+    }
+  } finally {
+    setTestEnv('ORCA_DSH_ALWAYS_APPROVE', previous);
   }
 }
 
@@ -557,30 +829,33 @@ async function testKiloDialectModelAndModeControl() {
   }
 }
 
-function testKiloSlotPrecedence() {
-  const originalSlot = process.env.ORCA_DSH_SLOT;
-  const originalQuestion = process.env.KILO_ENABLE_QUESTION_TOOL;
+function setTestEnv(key, value) {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+function testAcpSlotPrecedence() {
+  const keys = ['ORCA_DSH_SLOT', 'ORCA_DSH_INVOCATION_SLOT', 'KILO_ENABLE_QUESTION_TOOL'];
+  const original = keys.map((key) => process.env[key]);
   try {
-    for (const flag of ['false', 'true']) {
-      process.env.KILO_ENABLE_QUESTION_TOOL = flag;
-      process.env.ORCA_DSH_SLOT = ' Goose ';
-      assert.equal(isKiloDialect(), false);
-      for (const slot of ['KILO', '', 'unknown']) {
-        process.env.ORCA_DSH_SLOT = slot;
-        assert.equal(isKiloDialect(), true);
-      }
-      delete process.env.ORCA_DSH_SLOT;
-      assert.equal(isKiloDialect(), true);
+    for (const [slot, invocation, kiloFlag, expected] of [
+      [' Grok ', undefined, 'true', 'grok'],
+      [' KILO ', 'grok', undefined, 'kilo'],
+      [' Goose ', 'grok', 'true', 'goose'],
+      [undefined, ' GroK ', 'false', 'grok'],
+      ['unknown', 'grok', 'true', 'grok'],
+      ['', 'goose', 'false', 'kilo'],
+      [undefined, undefined, 'true', 'kilo'],
+      [undefined, 'kilo', undefined, 'goose'],
+      [undefined, undefined, undefined, 'goose'],
+    ]) {
+      [slot, invocation, kiloFlag].forEach((value, index) => setTestEnv(keys[index], value));
+      assert.equal(resolveAcpDialect(), expected);
+      assert.equal(isGrokDialect(), expected === 'grok');
+      assert.equal(isKiloDialect(), expected === 'kilo');
     }
-    delete process.env.KILO_ENABLE_QUESTION_TOOL;
-    assert.equal(isKiloDialect(), false);
-    process.env.ORCA_DSH_SLOT = ' kilo ';
-    assert.equal(isKiloDialect(), true);
   } finally {
-    if (originalSlot === undefined) delete process.env.ORCA_DSH_SLOT;
-    else process.env.ORCA_DSH_SLOT = originalSlot;
-    if (originalQuestion === undefined) delete process.env.KILO_ENABLE_QUESTION_TOOL;
-    else process.env.KILO_ENABLE_QUESTION_TOOL = originalQuestion;
+    keys.forEach((key, index) => setTestEnv(key, original[index]));
   }
 }
 
@@ -852,13 +1127,18 @@ async function testStartupDisposal() {
 
 const tests = [
   ['launcher --version', testLauncherVersion],
+  ['launcher agent stdio defaults and explicit overrides', testGrokLauncherInvocation],
   ['kilo models --verbose CLI discovery', testKiloModelsVerboseCli],
+  ['Grok models CLI discovery and launch-slot prefs', testGrokModelsCli],
+  ['Grok fallback model state and allow-listed context windows', testGrokCatalogMetadata],
   ['structural YAML documents, flow collections, and model defaults', testStructuralPatchDocuments],
   ['tool classification and ACP updates', testToolClassificationAndUpdates],
   ['assistant streaming deduplication', testAssistantStreamingDedup],
   ['model, reasoning_effort, provider prefixes, and permission mode control', testModelAndModeControl],
   ['kilo dialect model, code/plan modes, and default reasoning_effort', testKiloDialectModelAndModeControl],
-  ['explicit ACP slot takes precedence over the inherited Kilo flag', testKiloSlotPrecedence],
+  ['Grok model options, session snapshot, and effort selection', testGrokDialectModelControl],
+  ['Grok initial preset and approval mode', testGrokInitialPermissionModes],
+  ['explicit ACP slot takes precedence over invocation and the inherited Kilo flag', testAcpSlotPrecedence],
   ['plan requires a read-only preset and always defers tool approval', testPlanPresetFailuresAndApproval],
   ['provider visibility filter and cross-provider model switch', testProviderVisibilityFilterAndCrossProviderSwitch],
   ['MCP validation and stopReason mapping', testMcpValidationAndStopReason],
