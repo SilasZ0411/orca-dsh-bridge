@@ -66,7 +66,7 @@ export function providerSortRank(providerId, preferredProviderId) {
   return 4;
 }
 
-export function loadProfileModelCatalog(options = {}) {
+function loadProfileCatalogData(options) {
   const dshHome = options.dshHome ?? resolveDshHomeDir();
   const profileName = options.profile ?? pickActiveProfileName(dshHome);
   const patchPath = join(dshHome, 'profiles', profileName, 'cordis.patch.yml');
@@ -78,7 +78,8 @@ export function loadProfileModelCatalog(options = {}) {
     patchText = null;
   }
 
-  const providers = parsePatchProviders(patchText);
+  const patchMetadata = readPatchMetadata(patchText);
+  const providers = patchMetadata.providers;
   const seenIds = new Set(providers.map((p) => p.id));
   const cloneBuiltin = () => BUILTIN_DEEPSEEK_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
 
@@ -99,7 +100,7 @@ export function loadProfileModelCatalog(options = {}) {
     });
   }
 
-  const prefs = options.prefs ?? readBridgePrefs();
+  const prefs = options.prefs ?? readBridgePrefs(dshHome);
   const allowedProviders =
     options.allowedProviders !== undefined ? options.allowedProviders : resolveVisibleProviderFilter(prefs);
 
@@ -108,7 +109,7 @@ export function loadProfileModelCatalog(options = {}) {
     : providers;
 
   const preferredProviderId = prefs?.defaultSelection?.provider;
-  return filtered
+  const catalog = filtered
     .map((provider, index) => ({ provider, index }))
     .filter(({ provider }) => provider.models.length > 0)
     .sort(
@@ -117,42 +118,42 @@ export function loadProfileModelCatalog(options = {}) {
           providerSortRank(right.provider.id, preferredProviderId) || left.index - right.index,
     )
     .map(({ provider }) => provider);
+  return { catalog, providers, prefs, patchMetadata };
 }
 
-export function orderEffortsForKilo(efforts, defaultEffort) {
-  const unique = [];
-  for (const raw of efforts ?? []) {
-    const id = String(raw).trim();
-    if (id && !unique.includes(id)) unique.push(id);
-  }
-  if (unique.length === 0) return [];
-
-  const preferred =
-    defaultEffort && unique.includes(defaultEffort)
-      ? defaultEffort
-      : unique.includes('high')
-        ? 'high'
-        : unique.includes('medium')
-          ? 'medium'
-          : unique[0];
-
-  return [preferred, ...unique.filter((id) => id !== preferred)];
+export function loadProfileModelCatalog(options = {}) {
+  return loadProfileCatalogData(options).catalog;
 }
 
-export function formatKiloModelsVerbose(catalog) {
-  const chunks = [];
-  for (const provider of catalog) {
-    for (const model of provider.models) {
-      const modelKey = `${provider.id}/${model.id}`;
-      const ordered = orderEffortsForKilo(model.efforts, model.defaultEffort);
-      const metadata = { name: model.name };
-      if (ordered.length > 0) {
-        metadata.variants = Object.fromEntries(ordered.map((effort) => [effort, {}]));
-      }
-      chunks.push(`${modelKey}\n${JSON.stringify(metadata, null, 2)}`);
-    }
+export function loadFastInitSnapshot(options = {}) {
+  const { catalog, providers, prefs, patchMetadata } = loadProfileCatalogData(options);
+  const preferred = prefs?.defaultSelection;
+  const patchDefault = patchMetadata.defaultModel;
+  const separator = patchDefault.indexOf(' / ');
+  const [providerId, modelId] = preferred?.provider?.trim() && preferred.model?.trim()
+    ? [preferred.provider.trim(), preferred.model.trim()]
+    : separator >= 0
+      ? [patchDefault.slice(0, separator), patchDefault.slice(separator + 3)]
+      : [catalog[0]?.id, catalog[0]?.models[0]?.id];
+  const currentModelId = providerId && modelId ? `${providerId}/${modelId}` : undefined;
+  const provider = providers.find(({ id }) => id === providerId);
+  const defaultModel = provider?.models.find(({ id }) => id === modelId);
+  let stateCatalog = catalog;
+  if (currentModelId && !catalog.some((entry) => entry.id === providerId && entry.models.some(({ id }) => id === modelId))) {
+    const current = defaultModel ?? { id: modelId, name: modelId, efforts: [] };
+    stateCatalog = catalog.some(({ id }) => id === providerId)
+      ? catalog.map((entry) => entry.id === providerId ? { ...entry, models: [current, ...entry.models] } : entry)
+      : [{ id: providerId, label: provider?.label ?? providerLabel(providerId), models: [current] }, ...catalog];
   }
-  return chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
+  const imagePromptEnabled = defaultModel
+    ? defaultModel.supportsImages === true
+    : catalog.some((entry) => entry.models.some((model) => model.supportsImages === true));
+  return {
+    catalog,
+    currentModelId,
+    modelState: buildGrokModelStateFromCatalog(stateCatalog, currentModelId),
+    imagePromptEnabled,
+  };
 }
 
 export function formatGrokModelsList(catalog, prefs) {
@@ -170,8 +171,8 @@ export function formatGrokModelsList(catalog, prefs) {
 
 export function buildGrokModelStateFromCatalog(catalog, currentModelId) {
   const availableModels = catalog.flatMap((provider) => provider.models.map((model) => {
-    const efforts = orderEffortsForKilo(model.efforts, model.defaultEffort);
-    const [defaultEffort] = efforts;
+    const efforts = [...new Set((model.efforts ?? []).map((effort) => String(effort).trim()).filter(Boolean))];
+    const defaultEffort = [model.defaultEffort, 'high', 'medium'].find((id) => efforts.includes(id)) ?? efforts[0];
     const reasoningEfforts = efforts.map((id) => ({
       value: id,
       label: id,

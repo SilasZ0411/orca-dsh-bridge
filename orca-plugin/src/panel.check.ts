@@ -8,7 +8,9 @@ export default defineCheck({
         checkedAt: 1700000000000,
         version: '1.42.0',
         profile: 'desktop',
-        message: 'ACP launcher v1.42.0 ready with DSH profile "desktop".'
+        dshInstalled: true,
+        modelCount: 2,
+        message: 'ACP launcher v1.42.0 ready. Grok model discovery returned 2 models.'
       }
     }
   }

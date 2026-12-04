@@ -1,8 +1,13 @@
 #!/usr/bin/env node
-import { spawn, execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { findDshInstallDir } from '../orca-plugin/src/dsh-install.mjs';
+import { formatGrokModelsList, loadFastInitSnapshot, loadProfileModelCatalog } from '../packages/dsh-acp-orca/catalog.mjs';
+import { runFastInitProxy } from '../packages/dsh-acp-orca/fast-init-proxy.mjs';
+import { buildInitializeResult } from '../packages/dsh-acp-orca/initialize.mjs';
+import { readBridgePrefs } from '../packages/dsh-acp-orca/prefs.mjs';
 
 const REPORTED_VERSION = '1.42.0';
 const __filename = fileURLToPath(import.meta.url);
@@ -31,14 +36,14 @@ if (args.includes('--help') || args.includes('-h')) {
       '',
       'Usage:',
       '  orca-dsh-acp --version          Print advertised ACP adapter version',
-      '  orca-dsh-acp models [--verbose] List models for Grok (Kilo/OpenCode format with --verbose)',
+      '  orca-dsh-acp models             List models for Grok',
       '  orca-dsh-acp agent [--always-approve] stdio  Start the Grok ACP slot',
       '  orca-dsh-acp acp                Start DSH ACP JSON-RPC stdio server',
       '',
       'Environment variables:',
       '  ORCA_DSH_PROFILE       Override DSH profile (default: auto-detect desktop -> dsh-tui -> web -> acp)',
       '  ORCA_DSH_PROVIDERS     Comma-separated provider IDs to expose (e.g. cpa)',
-      '  ORCA_DSH_SLOT=grok|kilo|goose  Force the ACP dialect (auto-detected under Orca)',
+      '  ORCA_DSH_FAST_INIT=0    Disable launcher-only ACP discovery',
       '  ORCA_DSH_INSTALL_DIR   Override @deepseek-ai/dsh package directory',
       '  ORCA_DSH_ACP_DEBUG=1   Print extra diagnostics to stderr',
     ].join('\n') + '\n',
@@ -46,56 +51,9 @@ if (args.includes('--help') || args.includes('-h')) {
 }
 
 if (args[0] === 'models') {
-  const { formatGrokModelsList, formatKiloModelsVerbose, loadProfileModelCatalog } = await import(
-    pathToFileURL(join(projectRoot, 'packages', 'dsh-acp-orca', 'catalog.mjs')).href
-  );
-  const catalog = loadProfileModelCatalog();
-  if (args.includes('--verbose')) {
-    await writeStdoutAndExit(formatKiloModelsVerbose(catalog));
-  }
-  const { readBridgePrefs } = await import('../packages/dsh-acp-orca/prefs.mjs');
-  await writeStdoutAndExit(formatGrokModelsList(catalog, readBridgePrefs()));
-}
-
-function isValidDshDir(dir) {
-  return Boolean(dir && existsSync(join(dir, 'package.json')) && existsSync(join(dir, 'lib', 'profile-boot.js')));
-}
-
-function findDshInstallDir() {
-  const candidates = [];
-  if (process.env.ORCA_DSH_INSTALL_DIR) {
-    candidates.push(process.env.ORCA_DSH_INSTALL_DIR);
-  }
-
-  // Standard global npm layout relative to Node executable or APPDATA
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    candidates.push(join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh'));
-  }
-  const nodeDir = dirname(process.execPath);
-  candidates.push(
-    join(nodeDir, 'node_modules', '@deepseek-ai', 'dsh'),
-    resolve(nodeDir, '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh'),
-  );
-
-  for (const candidate of candidates) {
-    if (isValidDshDir(candidate)) return candidate;
-  }
-
-  // Query npm root -g as dynamic fallback
-  try {
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const globalRoot = execFileSync(npmBin, ['root', '-g'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 5000,
-    }).trim();
-    const candidate = join(globalRoot, '@deepseek-ai', 'dsh');
-    if (isValidDshDir(candidate)) return candidate;
-  } catch {
-    // Ignore and surface clear error below
-  }
-
-  return null;
+  const prefs = readBridgePrefs();
+  const catalog = loadProfileModelCatalog({ prefs });
+  await writeStdoutAndExit(formatGrokModelsList(catalog, prefs));
 }
 
 const dshInstallDir = findDshInstallDir();
@@ -110,42 +68,40 @@ const stdoutGuardUrl = pathToFileURL(join(__dirname, 'stdout-guard.mjs')).href;
 const runnerPath = join(__dirname, 'dsh-acp-runner.mjs');
 const overlayPath = join(projectRoot, 'config', 'orca-acp-overlay.yml');
 
-const child = spawn(
-  process.execPath,
-  ['--import', stdoutGuardUrl, runnerPath],
-  {
-    cwd: process.cwd(),
-    stdio: ['inherit', 'inherit', 'inherit'],
-    env: {
-      ...process.env,
-      ORCA_DSH_INSTALL_DIR: dshInstallDir,
-      ORCA_DSH_OVERLAY_PATH: overlayPath,
-      ...(args[0] === 'agent' ? {
-        ORCA_DSH_INVOCATION_SLOT: 'grok',
-        ...(process.env.ORCA_DSH_ALWAYS_APPROVE === undefined
-          ? { ORCA_DSH_ALWAYS_APPROVE: args.includes('--always-approve') ? '1' : '0' }
-          : {}),
-      } : {}),
-    },
-  },
-);
-
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, () => {
-    if (!child.killed) {
-      child.kill(signal);
-    }
-  });
+const childEnv = {
+  ...process.env,
+  ORCA_DSH_INSTALL_DIR: dshInstallDir,
+  ORCA_DSH_OVERLAY_PATH: overlayPath,
+};
+if (args[0] === 'agent' && process.env.ORCA_DSH_ALWAYS_APPROVE === undefined) {
+  childEnv.ORCA_DSH_ALWAYS_APPROVE = args.includes('--always-approve') ? '1' : '0';
 }
 
-child.on('error', (error) => {
-  process.stderr.write(`[orca-dsh-acp] Failed to spawn runner: ${error.message}\n`);
-  process.exit(1);
-});
+let child;
+const signals = ['SIGINT', 'SIGTERM'];
+function forwardSignal(signal) {
+  if (child && !child.killed) child.kill(signal);
+}
 
-child.on('exit', (code, signal) => {
-  if (signal) {
-    process.exit(1);
-  }
-  process.exit(code ?? 0);
-});
+try {
+  process.exitCode = await runFastInitProxy({
+    stdin: process.stdin,
+    stdout: process.stdout,
+    stderr: process.stderr,
+    fastInitEnabled: process.env.ORCA_DSH_FAST_INIT !== '0',
+    buildInitResponse() {
+      const { modelState, imagePromptEnabled } = loadFastInitSnapshot();
+      return buildInitializeResult(1, modelState, imagePromptEnabled);
+    },
+    spawnRunner() {
+      child = spawn(process.execPath, ['--import', stdoutGuardUrl, runnerPath], {
+        env: childEnv,
+        stdio: ['pipe', 'pipe', 'inherit'],
+      });
+      for (const signal of signals) process.on(signal, forwardSignal);
+      return child;
+    },
+  });
+} finally {
+  for (const signal of signals) process.off(signal, forwardSignal);
+}

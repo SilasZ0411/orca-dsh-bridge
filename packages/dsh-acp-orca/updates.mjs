@@ -108,14 +108,7 @@ export function toolCallUpdate(event) {
     status: 'in_progress',
     rawInput,
     ...(locations ? { locations } : {}),
-    _meta: {
-      'x.ai/tool': { name },
-      goose: {
-        toolCall: {
-          toolName: name,
-        },
-      },
-    },
+    _meta: { 'x.ai/tool': { name } },
   };
 }
 

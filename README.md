@@ -5,7 +5,7 @@
 ## 核心特性
 
 - 绑定 **`Grok`** 即可在同一个 DSH 原生对话槽位使用流式回复、工具调用卡片、权限切换和 `session/load` 历史回放。原生下拉框会显示供应商与模型支持的推理强度。
-- 编排任务可用 `orca orchestration worker-start --agent grok --model <provider/model> --effort <level>` 指定模型与推理强度。`Kilocode` 和 `Goose` 仍可作为兼容槽位使用。
+- 编排任务可用 `orca orchestration worker-start --agent grok --model <provider/model> --effort <level>` 指定模型与推理强度。
 - **100% 继承 DSH 原生能力与插件**：直接通过 DSH 官方导出的 `@deepseek-ai/dsh/profile-boot` 加载你本机激活的 DSH Profile（自动按 `desktop → dsh-tui → web → acp` 顺序发现，亦可通过 `ORCA_DSH_PROFILE` 指定），完整保留你已安装的全部记忆、桌面控制、PTC 代码执行和第三方插件，以及自定义 LLM Provider。
 - **Stdout 隔离护盾**：启动前预加载 `bin/stdout-guard.mjs`，将第三方插件的杂项日志重定向至 `stderr`，保证 JSON-RPC 帧零污染。
 - **零侵入 & 配套 Orca 插件**：不改动 Orca `app.asar` 或全局 `@deepseek-ai/dsh`；附带标准 Orca 侧边栏配套插件（`orca-plugin/`），可实时查看当前 DSH Profile、已继承插件、模型 Provider 摘要并一键启动对话或执行自检。
@@ -17,14 +17,14 @@ Orca Native Chat (Grok Custom Command)
   │  `models` 快速发现模型，`agent [--always-approve] stdio` 启动 ACP 会话
   ▼
 bin/orca-dsh-acp.cmd (.mjs)
+  ├── packages/dsh-acp-orca/fast-init-proxy.mjs  # 读取本地模型元数据并按需启动 DSH
   ├── bin/stdout-guard.mjs       # 抢占真实 stdout 给 ACP，重定向杂项日志到 stderr
   ├── bin/dsh-acp-runner.mjs     # 调用 @deepseek-ai/dsh/profile-boot 加载本机 DSH Profile
   ├── config/orca-acp-overlay.yml# 屏蔽 Web/TUI/遥测入口，挂载增强型 orca-acp 插件
   └── packages/dsh-acp-orca/     # 增强型 Cordis ACP 插件：
         • 实时流式 text-delta / reasoning-delta（带 commit 去重）
         • Grok 通过 ACP 发布 provider/model、逐模型推理强度和可用的上下文窗口
-        • 兼容 Kilocode 的 `models --verbose` 与 `code`/`plan`，以及 Goose 的模型选项和权限模式
-        • 工具分类 (read/edit/search/execute/fetch)、locations、_meta['x.ai/tool'] 和 _meta.goose.toolCall
+        • 工具分类 (read/edit/search/execute/fetch)、locations、_meta['x.ai/tool']
         • session/load 历史回放 + session/delete 探针清理
 ```
 
@@ -60,7 +60,8 @@ node bin/orca-dsh-acp.mjs --version
    - **Windows**：`<你的路径>\orca-dsh-bridge\bin\orca-dsh-acp.cmd`
    - **macOS / Linux**：`<你的路径>/orca-dsh-bridge/bin/orca-dsh-acp.mjs`（确保已 `chmod +x bin/orca-dsh-acp.mjs`）
 2. 回到工作区新建一个 **Grok** 原生对话，在模型菜单里选择模型及其支持的推理强度。Orca 通过 `agent [--always-approve] stdio` 启动本机 DSH。
-3. Grok 绑定成功后，可以清除原先为 DSH 设置的 **Goose** 和 **Kilocode** Custom Command，释放这两个槽位。
+
+Grok 查询模型时，启动器从本地 Profile 元数据直接响应 `initialize`。如果 Orca 只查询模型并关闭输入，启动器直接退出。收到会话请求时，启动器加载 DSH Profile 并转发请求。
 
 ### 环境变量（可选）
 
@@ -68,7 +69,7 @@ node bin/orca-dsh-acp.mjs --version
 | --- | --- | --- |
 | `ORCA_DSH_PROFILE` | 强制指定要加载的 DSH Profile 名称 | 自动按 `desktop → dsh-tui → web → acp` 探测 |
 | `ORCA_DSH_PROVIDERS` | 逗号分隔的供应商 ID 列表（如 `cpa`），用于只暴露指定供应商 | 全部供应商（或读取插件保存的过滤偏好） |
-| `ORCA_DSH_SLOT=grok\|kilo\|goose` | 强制指定 ACP 方言。需要兼容旧槽位时可设为 `kilo` 或 `goose` | 在 Orca 下自动识别 |
+| `ORCA_DSH_FAST_INIT=0` | 禁用本地 ACP 快速发现，直接启动 DSH 处理 `initialize` | 启用快速发现 |
 | `ORCA_DSH_PREFS_PATH` | 自定义桥接偏好文件路径 | `~/.dsh/orca-bridge-prefs.json` |
 | `ORCA_DSH_INSTALL_DIR` | 手动指定全局 `@deepseek-ai/dsh` 包目录 | 自动探测全局 npm 目录 |
 | `ORCA_DSH_ACP_DEBUG` | 设为 `1` 时向 `stderr` 输出启动调试信息 | 未开启 |
@@ -80,7 +81,7 @@ node bin/orca-dsh-acp.mjs --version
 - 当前激活的 DSH Profile、Agent 预设（如 `ptc`）、默认模型与权限档位总览
 - **供应商 → 模型 → 推理强度二级联动选择器**：先选择 `CPA` / `DeepSeek 内置账号` / `DeepSeek API`，再浏览该供应商的模型列表与支持的多档推理强度，并可一键将原生下拉菜单过滤为仅显示当前供应商或设为新会话默认配置（仅读取元信息，绝不读取或暴露任何 API Key）
 - 已安装 DSH 插件列表与模型配置概览
-- 一键启动 DSH 原生对话（支持附带初始 Prompt）与一键自检（Smoke Test）
+- 一键在 Grok 启动 DSH 原生对话，可附带初始提示词。Smoke Test 检查活动 Profile、DSH 安装、启动器版本和 `models` 输出，并报告模型数量。
 - 状态栏实时指示器与命令面板快捷命令
 
 本地加载与验证命令：
@@ -101,7 +102,7 @@ orca plugin dev load ./orca-plugin
 # 运行离线单元测试（无需外部 LLM 服务，CI 默认执行）
 npm test
 
-# 运行完整端到端 ACP 实测（将真实启动本机 DSH Profile 并测试模型切换、流式对话、工具调用、历史回放与清理）
+# 运行 Grok ACP 端到端测试，验证快速发现、模型切换、流式对话、工具调用、历史回放与清理
 npm run verify:acp
 ```
 

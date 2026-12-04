@@ -326,6 +326,7 @@ function modelMetadata(models, reasoning) {
     const efforts = Object.keys(mapping(model.reasoningEfforts) ?? {});
     const description = string(model.description) ? model.description : undefined;
     const defaultEffort = string(model.defaultEffort) ?? string(model.reasoning) ?? reasoning;
+    const supportsImages = Array.isArray(model.input) && model.input.some((value) => string(value)?.toLowerCase() === 'image');
     const rawContextWindow = model.contextWindow;
     const contextWindow = typeof rawContextWindow === 'string' && /^\d+$/.test(rawContextWindow)
       ? Number(rawContextWindow)
@@ -336,6 +337,7 @@ function modelMetadata(models, reasoning) {
       efforts,
       ...(description ? { description } : {}),
       ...(efforts.includes(defaultEffort) ? { defaultEffort } : {}),
+      ...(Array.isArray(model.input) ? { supportsImages } : {}),
       ...(Number.isSafeInteger(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
     }];
   });

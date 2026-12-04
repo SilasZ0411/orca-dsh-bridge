@@ -7,37 +7,21 @@ export function resolveDshHomeDir() {
   return envHome ? resolve(envHome) : join(homedir(), '.dsh');
 }
 
-export function resolveBridgePrefsPath() {
+export function resolveBridgePrefsPath(dshHome = resolveDshHomeDir()) {
   const override = process.env.ORCA_DSH_PREFS_PATH?.trim();
-  return override ? resolve(override) : join(resolveDshHomeDir(), 'orca-bridge-prefs.json');
-}
-
-export function resolveAcpDialect() {
-  const slot = process.env.ORCA_DSH_SLOT?.trim().toLowerCase();
-  if (slot === 'grok' || slot === 'kilo' || slot === 'goose') return slot;
-  if (process.env.ORCA_DSH_INVOCATION_SLOT?.trim().toLowerCase() === 'grok') return 'grok';
-  return process.env.KILO_ENABLE_QUESTION_TOOL !== undefined ? 'kilo' : 'goose';
-}
-
-export function isGrokDialect() {
-  return resolveAcpDialect() === 'grok';
-}
-
-export function isKiloDialect() {
-  return resolveAcpDialect() === 'kilo';
+  return override ? resolve(override) : join(dshHome, 'orca-bridge-prefs.json');
 }
 
 function emptyPrefs() {
   return {
     version: 1,
-    launchSlot: 'grok',
     visibleProviders: null,
     defaultSelection: null,
   };
 }
 
-export function readBridgePrefs() {
-  const prefsPath = resolveBridgePrefsPath();
+export function readBridgePrefs(dshHome) {
+  const prefsPath = resolveBridgePrefsPath(dshHome);
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(prefsPath, 'utf8'));
@@ -47,8 +31,6 @@ export function readBridgePrefs() {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return emptyPrefs();
   }
-
-  const launchSlot = parsed.launchSlot === 'kilo' || parsed.launchSlot === 'goose' ? parsed.launchSlot : 'grok';
 
   let visibleProviders = null;
   if (Array.isArray(parsed.visibleProviders)) {
@@ -83,7 +65,6 @@ export function readBridgePrefs() {
 
   return {
     version: 1,
-    launchSlot,
     visibleProviders,
     defaultSelection,
   };

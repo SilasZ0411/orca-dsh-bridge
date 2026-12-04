@@ -11,6 +11,7 @@ import { resolveDshHomeDir } from '../packages/dsh-acp-orca/prefs.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const projectRoot = resolve(__dirname, '..');
+const launcherPath = join(projectRoot, 'bin', 'orca-dsh-acp.mjs');
 const cmdPath = process.platform === 'win32'
   ? join(projectRoot, 'bin', 'orca-dsh-acp.cmd')
   : join(projectRoot, 'bin', 'orca-dsh-acp.mjs');
@@ -27,43 +28,57 @@ function testVersion() {
   log(`PASS --version => ${out}`);
 }
 
-function testModelsVerbose(childEnv) {
-  const startedAt = Date.now();
-  const out = process.platform === 'win32'
-    ? execFileSync('cmd.exe', ['/d', '/c', cmdPath, 'models', '--verbose'], {
-        encoding: 'utf8',
-        env: childEnv,
-        timeout: 5000,
-      })
-    : execFileSync(cmdPath, ['models', '--verbose'], {
-        encoding: 'utf8',
-        env: childEnv,
-        timeout: 5000,
-      });
-  const elapsedMs = Date.now() - startedAt;
-  assert.ok(elapsedMs < 5000, `models --verbose took too long: ${elapsedMs}ms`);
-  assert.ok(!/apiKey\b|sk-[A-Za-z0-9]{12,}/i.test(out), 'models --verbose output must never contain secret keys');
-
-  const lines = out.split(/\r?\n/);
-  const parsed = [];
-  for (let i = 0; i < lines.length; i++) {
-    const id = lines[i].trim();
-    const slash = id.indexOf('/');
-    if (!(slash > 0 && slash < id.length - 1 && !/\s/.test(id) && !id.startsWith('{'))) continue;
-    let meta;
-    if (lines[i + 1]?.startsWith('{')) {
-      const start = i + 1;
-      let end = start;
-      while (end < lines.length && lines[end].trimEnd() !== '}') end++;
-      i = end;
-      meta = JSON.parse(lines.slice(start, end + 1).join('\n'));
-    }
-    parsed.push({ id, meta });
-  }
-  assert.ok(parsed.some((m) => m.id.startsWith('cpa/') && m.meta?.variants), 'must parse cpa/ models with variants');
-  log(`PASS models --verbose => ${parsed.length} models in ${elapsedMs}ms`);
+function testGrokModelsCli(childEnv) {
+  const startedAt = performance.now();
+  const out = execFileSync(process.execPath, [launcherPath, 'models'], {
+    encoding: 'utf8', env: childEnv, timeout: 5000,
+  });
+  const elapsedMs = Math.round(performance.now() - startedAt);
+  assert.ok(elapsedMs < 5000, 'Grok models discovery exceeded 5000ms');
+  assert.ok(!/apiKey\b|sk-[A-Za-z0-9]{12,}|Bearer\s+\S+|authorization\s*:/i.test(out),
+    'Grok models discovery exposed a secret pattern');
+  const [header, ...rows] = out.trimEnd().split(/\r?\n/);
+  assert.equal(header, 'Available models:');
+  assert.ok(rows.some((row) => /^[*-] cpa\//.test(row)), 'models must expose CPA models');
+  log(`PASS Grok models => ${rows.length} models in ${elapsedMs}ms`);
 }
 
+const initializeParams = {
+  protocolVersion: 1,
+  clientInfo: { name: 'orca-dsh-e2e', version: '0.1.0' },
+  clientCapabilities: {},
+};
+
+function spawnLauncher(childEnv, args) {
+  return spawn(process.execPath, [launcherPath, ...args], {
+    cwd: projectRoot, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+async function testFastInitializeDiscovery(childEnv) {
+  const startedAt = performance.now();
+  let initializeMs;
+  let modelCount;
+  await withAcpTestClient(spawnLauncher(childEnv, ['agent', 'stdio']), async (client) => {
+    const init = await client.request('initialize', initializeParams, 5000);
+    initializeMs = Math.round(performance.now() - startedAt);
+    const models = init._meta?.modelState?.availableModels ?? [];
+    assert.ok(models.some(({ modelId, _meta }) => modelId.startsWith('cpa/') &&
+      _meta?.supportsReasoningEffort === true && _meta.reasoningEfforts?.length > 0),
+    'fast initialize must advertise CPA models with reasoning effort options');
+    modelCount = models.length;
+  });
+  const elapsedMs = Math.round(performance.now() - startedAt);
+  assert.ok(elapsedMs < 5000, `fast discovery and EOF took ${elapsedMs}ms`);
+  log(`PASS fast initialize => ${modelCount} models in ${initializeMs}ms, EOF exit 0 in ${elapsedMs}ms`);
+}
+
+function assertGrokModels(models, expectedCurrent) {
+  assert.ok(models?.currentModelId, 'Grok model state must include currentModelId');
+  assert.ok(models.availableModels?.some((model) => model.modelId === models.currentModelId),
+    'availableModels must include the current model');
+  if (expectedCurrent) assert.equal(models.currentModelId, expectedCurrent);
+}
 
 export class AcpTestClient {
   #proc;
@@ -359,20 +374,17 @@ function isolatedEnvironment(tmpDir) {
     DSH_TELEMETRY_DISABLED: '1',
     ORCA_DSH_PROFILE: profile,
     ORCA_DSH_PREFS_PATH: join(tmpDir, 'orca-bridge-prefs.json'),
-    ORCA_DSH_SLOT: 'goose',
   };
   delete env.ORCA_DSH_PROVIDERS;
-  delete env.KILO_ENABLE_QUESTION_TOOL;
+  delete env.ORCA_DSH_ALWAYS_APPROVE;
+  delete env.ORCA_DSH_FAST_INIT;
   return env;
 }
 
 async function verifySessionLifecycle(client, { newSession, deleteSession }) {
   // 1. initialize
-  const init = await client.request('initialize', {
-    protocolVersion: 1,
-    clientInfo: { name: 'orca-dsh-e2e', version: '0.1.0' },
-    clientCapabilities: {},
-  }, 60000);
+  const init = await client.request('initialize', initializeParams, 60000);
+  assertGrokModels(init._meta?.modelState);
   assert.equal(init.agentCapabilities?.loadSession, true, 'loadSession capability must be true');
   assert.ok(init.agentCapabilities?.sessionCapabilities?.delete, 'sessionCapabilities.delete must be present');
   log(`PASS initialize => agent=${init.agentInfo?.name} protocol=${init.protocolVersion}`);
@@ -385,7 +397,8 @@ async function verifySessionLifecycle(client, { newSession, deleteSession }) {
   const modelOpt = findConfigOption(s1.configOptions, (o) => o.category === 'model');
   const modeOpt = findConfigOption(s1.configOptions, (o) => o.category === 'mode');
   assert.ok(modelOpt, 'configOptions must include model');
-  assert.ok(modeOpt, 'configOptions must include mode');
+  assert.equal(modeOpt?.currentValue, 'auto', 'agent --always-approve must start in auto mode');
+  assertGrokModels(s1.models, modelOpt.currentValue);
   const flatModels = flattenGroupOptions(modelOpt);
   assert.ok(flatModels.length > 0, 'model catalog must be non-empty');
   assert.ok(flatModels.some((m) => m.group === 'cpa'), 'ACP catalog is missing the configured CPA models');
@@ -395,69 +408,51 @@ async function verifySessionLifecycle(client, { newSession, deleteSession }) {
   );
   log(`PASS session/new => id=${s1.sessionId}, models=${flatModels.length}, currentModel=${modelOpt.currentValue}, currentMode=${modeOpt.currentValue}`);
 
-  // 3. session/set_config_option (mode, model -> config_option_update, non-empty reasoning_effort low -> high)
-  const modeRes = await client.request('session/set_config_option', {
-    sessionId: s1.sessionId,
-    configId: modeOpt.id,
-    value: 'auto',
-  });
-  const updatedMode = findConfigOption(modeRes.configOptions, (o) => o.category === 'mode');
-  assert.equal(updatedMode?.currentValue, 'auto', 'mode must update to auto');
-
-  const preferredModel =
-    flatModels.find((m) => m.value === JSON.stringify(['cpa', 'deepseek-v4.1-flash'])) ??
-    flatModels.find((m) => m.group === 'cpa') ??
-    flatModels[0];
-  client.drainNotifications();
-  const modelRes = await client.request('session/set_config_option', {
-    sessionId: s1.sessionId,
-    configId: modelOpt.id,
-    value: preferredModel.value,
-  });
-  const updatedModelOpt = findConfigOption(modelRes.configOptions, (o) => o.category === 'model');
-  assert.equal(updatedModelOpt?.currentValue, preferredModel.value, 'model must update');
-  const configNotifs = client
-    .drainNotifications()
-    .map((n) => n.params?.update)
-    .filter((u) => u?.sessionUpdate === 'config_option_update');
-  assert.ok(configNotifs.length >= 1, 'set_config_option must emit session/update config_option_update');
-
-  const effortOpt = findConfigOption(modelRes.configOptions, (o) => o.category === 'thought_level');
-  if (effortOpt) {
-    assert.ok(
-      (effortOpt.options ?? []).every((o) => typeof o.value === 'string' && o.value.length > 0),
-      'reasoning_effort options must never contain empty string values',
-    );
-    assert.ok(
-      typeof effortOpt.currentValue === 'string' && effortOpt.currentValue.length > 0,
-      'reasoning_effort currentValue must be non-empty',
-    );
-    if (effortOpt.options?.some((o) => o.value === 'low')) {
-      const lowRes = await client.request('session/set_config_option', {
-        sessionId: s1.sessionId,
-        configId: effortOpt.id,
-        value: 'low',
-      });
-      assert.equal(
-        findConfigOption(lowRes.configOptions, (o) => o.category === 'thought_level')?.currentValue,
-        'low',
-        'reasoning_effort must update to low',
-      );
-    }
-    if (effortOpt.options?.some((o) => o.value === 'high')) {
-      const effortRes = await client.request('session/set_config_option', {
-        sessionId: s1.sessionId,
-        configId: effortOpt.id,
-        value: 'high',
-      });
-      assert.equal(
-        findConfigOption(effortRes.configOptions, (o) => o.category === 'thought_level')?.currentValue,
-        'high',
-        'reasoning_effort must update back to high',
-      );
-    }
+  async function setOption(configId, value) {
+    const result = await client.request('session/set_config_option', {
+      sessionId: s1.sessionId, configId, value,
+    });
+    return result.configOptions;
   }
-  log(`PASS set_config_option => mode=auto, model=${preferredModel.value}, effort=${effortOpt?.currentValue ?? 'n/a'}`);
+
+  async function switchModel(value) {
+    client.drainNotifications();
+    const options = await setOption(modelOpt.id, value);
+    assert.equal(findConfigOption(options, (o) => o.category === 'model')?.currentValue, value);
+    assert.ok(client.drainNotifications().some((n) => {
+      const update = n.params?.update;
+      return update?.sessionUpdate === 'config_option_update' &&
+        update.configOptions?.some((option) => option.id === modelOpt.id && option.currentValue === value);
+    }), 'model switch must emit config_option_update with the selected model');
+    return options;
+  }
+
+  const supportsMaxFallback = ({ modelId, _meta }) => modelId.startsWith('cpa/') &&
+    _meta?.reasoningEfforts?.some(({ value }) => value === 'max') &&
+    !_meta?.reasoningEfforts?.some(({ value }) => value === 'xhigh');
+  const maxModel = (s1.models.availableModels.find((entry) =>
+    entry.modelId === 'cpa/glm-5.3' && supportsMaxFallback(entry))) ??
+    s1.models.availableModels.find(supportsMaxFallback);
+  if (maxModel) {
+    await switchModel(maxModel.modelId);
+    const options = await setOption('reasoning_effort', 'xhigh');
+    assert.equal(findConfigOption(options, (o) => o.category === 'thought_level')?.currentValue, 'max');
+    log(`PASS xhigh -> max fallback on ${maxModel.modelId}`);
+  } else {
+    log('SKIP xhigh -> max fallback because the live catalog has no eligible CPA model');
+  }
+
+  const preferredModel = flatModels.find((m) => m.value === 'cpa/deepseek-v4.1-flash') ??
+    flatModels.find((m) => m.group === 'cpa');
+  const modelOptions = await switchModel(preferredModel.value);
+  const effortOpt = findConfigOption(modelOptions, (o) => o.category === 'thought_level');
+  assert.ok(effortOpt?.options?.every(({ value }) => typeof value === 'string' && value.length > 0),
+    'CPA model must expose non-empty effort option values');
+  for (const value of ['low', 'high']) {
+    const options = await setOption(effortOpt.id, value);
+    assert.equal(findConfigOption(options, (o) => o.category === 'thought_level')?.currentValue, value);
+  }
+  log(`PASS set_config_option => mode=auto, model=${preferredModel.value}, effort=low -> high`);
 
   // 4. session/prompt (live streaming check without duplicate emission)
   client.drainNotifications();
@@ -471,10 +466,10 @@ async function verifySessionLifecycle(client, { newSession, deleteSession }) {
   const text1 = msgChunks1.map((u) => u.content?.text ?? '').join('');
   assert.ok(msgChunks1.length >= 1, 'must receive agent_message_chunk');
   assert.ok(text1.includes('收到'), `expected reply to contain 收到, got ${JSON.stringify(text1)}`);
-  assert.ok(!/收到\s*收到/.test(text1), `duplicate text detected in streamed output: ${JSON.stringify(text1)}`);
+  assert.equal(text1.match(/收到/g)?.length, 1, 'duplicate acknowledgment in streamed output');
   log(`PASS prompt#1 streaming (${msgChunks1.length} chunks) => ${JSON.stringify(text1)}`);
 
-  // 5. session/prompt triggering workspace tool call (kind + _meta.goose.toolCall.toolName)
+  // 5. session/prompt triggering workspace tool call (kind + _meta['x.ai/tool'].name)
   client.drainNotifications();
   const prompt2 = await client.request('session/prompt', {
     sessionId: s1.sessionId,
@@ -489,11 +484,12 @@ async function verifySessionLifecycle(client, { newSession, deleteSession }) {
     .map((u) => u.content?.text ?? '')
     .join('');
   assert.ok(toolCalls.length >= 1, `expected at least one tool_call, got 0. Text=${JSON.stringify(text2)}`);
-  assert.ok(toolCalls.every((tc) => Boolean(tc._meta?.goose?.toolCall?.toolName)), 'tool_call missing _meta.goose.toolCall.toolName');
+  assert.ok(toolCalls.every((tc) => Boolean(tc._meta?.['x.ai/tool']?.name)), 'tool_call missing Grok tool name');
   assert.ok(toolCalls.some((tc) => tc.kind !== 'other'), `expected classified tool kind, got ${toolCalls.map((t) => t.kind)}`);
-  assert.ok(toolUpdates.some((tu) => tu.status === 'completed'), 'expected completed tool_call_update');
+  assert.ok(toolCalls.some((call) => call.kind !== 'other' && toolUpdates.some((update) =>
+    update.toolCallId === call.toolCallId && update.status === 'completed')), 'expected a classified tool call to complete');
   assert.ok(text2.includes('orca-dsh-bridge'), `expected reply to include orca-dsh-bridge, got ${JSON.stringify(text2)}`);
-  log(`PASS prompt#2 tool call (${toolCalls.map((t) => `${t._meta.goose.toolCall.toolName}:${t.kind}`).join(', ')}) => ${JSON.stringify(text2)}`);
+  log(`PASS prompt#2 tool call (${toolCalls.map((t) => `${t._meta['x.ai/tool'].name}:${t.kind}`).join(', ')}) => ${JSON.stringify(text2)}`);
 
   // 6. session/close + session/load history replay
   await client.request('session/close', { sessionId: s1.sessionId });
@@ -504,6 +500,7 @@ async function verifySessionLifecycle(client, { newSession, deleteSession }) {
     mcpServers: [],
   }, 30000);
   assert.ok(Array.isArray(loaded.configOptions), 'session/load must return configOptions');
+  assertGrokModels(loaded.models, preferredModel.value);
   const replayNotifs = client.drainNotifications().map((n) => n.params?.update).filter(Boolean);
   const replayedUsers = replayNotifs.filter((u) => u.sessionUpdate === 'user_message_chunk');
   const replayedAssistant = replayNotifs.filter((u) => u.sessionUpdate === 'agent_message_chunk');
@@ -532,13 +529,9 @@ async function main() {
     testVersion();
     tmpDir = mkdtempSync(join(tmpdir(), 'orca-dsh-e2e-'));
     const childEnv = isolatedEnvironment(tmpDir);
-    testModelsVerbose(childEnv);
-    const proc = spawn(process.execPath, [join(projectRoot, 'bin', 'orca-dsh-acp.mjs'), 'acp'], {
-      cwd: projectRoot,
-      env: childEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    await withAcpTestClient(proc, verifySessionLifecycle);
+    testGrokModelsCli(childEnv);
+    await testFastInitializeDiscovery(childEnv);
+    await withAcpTestClient(spawnLauncher(childEnv, ['agent', '--always-approve', 'stdio']), verifySessionLifecycle);
     log('PASS clean shutdown on stdin EOF (exit 0)');
     log('ALL E2E CHECKS PASSED');
   } finally {

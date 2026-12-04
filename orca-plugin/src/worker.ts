@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { findDshInstallDir } from './dsh-install.mjs'
 import { readPatchMetadata } from './patch-metadata.mjs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -11,7 +12,6 @@ import type {
   DshBridgeStatus,
   DshDefaultSelection,
   DshLaunchResult,
-  DshLaunchSlot,
   DshLauncherStatus,
   DshModelEntry,
   DshPluginEntry,
@@ -56,7 +56,7 @@ function pickActiveProfile(dshHome: string, override: string): string | null {
   const profilesDir = join(dshHome, 'profiles')
   const explicit = override.trim() || process.env.ORCA_DSH_PROFILE?.trim() || ''
   if (explicit) {
-    return existsSync(join(profilesDir, explicit, 'package.json')) ? explicit : explicit
+    return existsSync(join(profilesDir, explicit, 'package.json')) ? explicit : null
   }
   for (const name of PROFILE_ORDER) {
     if (existsSync(join(profilesDir, name, 'package.json'))) {
@@ -103,22 +103,18 @@ function normalizeDefaultSelection(raw: unknown): DshDefaultSelection | null {
   }
 }
 
-function normalizeLaunchSlot(raw: unknown): DshLaunchSlot {
-  return raw === 'kilo' || raw === 'goose' ? raw : 'grok'
-}
-
 function readBridgePrefs(prefsPath: string): DshBridgePrefs {
   const raw = safeReadText(prefsPath)
-  if (!raw) return { launchSlot: 'grok', visibleProviders: null, defaultSelection: null }
+  if (!raw) return { version: 1, visibleProviders: null, defaultSelection: null }
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>
     return {
-      launchSlot: normalizeLaunchSlot(parsed.launchSlot),
+      version: 1,
       visibleProviders: normalizeVisibleProviders(parsed.visibleProviders),
       defaultSelection: normalizeDefaultSelection(parsed.defaultSelection)
     }
   } catch {
-    return { launchSlot: 'grok', visibleProviders: null, defaultSelection: null }
+    return { version: 1, visibleProviders: null, defaultSelection: null }
   }
 }
 
@@ -126,7 +122,6 @@ function writeBridgePrefs(prefsPath: string, next: DshBridgePrefs): void {
   mkdirSync(dirname(prefsPath), { recursive: true })
   const payload = {
     version: 1,
-    launchSlot: next.launchSlot,
     visibleProviders: next.visibleProviders,
     defaultSelection: next.defaultSelection
   }
@@ -242,18 +237,44 @@ function resolveDefaultLauncherPath(): string | null {
   }
 }
 
-async function probeLauncherVersion(launcherPath: string): Promise<string | null> {
+function launcherProbeEnv(dshHome: string, activeProfile: string | null): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    DSH_HOME: dshHome,
+    ORCA_DSH_PREFS_PATH: resolveBridgePrefsPath(dshHome),
+    ...(activeProfile ? { ORCA_DSH_PROFILE: activeProfile } : {})
+  }
+}
+
+async function probeLauncher(
+  launcherPath: string, argument: '--version' | 'models', env: NodeJS.ProcessEnv
+): Promise<string | null> {
   if (!existsSync(launcherPath)) return null
+  const options = { timeout: 5000, windowsHide: true, env }
   try {
+    let executable = launcherPath
+    let args: string[] = [argument]
     const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(launcherPath)
-    const { stdout } = isWinCmd
-      ? await execFileAsync('cmd.exe', ['/d', '/c', launcherPath, '--version'], { timeout: 5000 })
-      : await execFileAsync(launcherPath, ['--version'], { timeout: 5000 })
-    const trimmed = stdout.trim()
-    return trimmed.length > 0 ? trimmed : null
+    if (isWinCmd) {
+      const script = resolve(launcherPath)
+      // Quotes protect spaces and metacharacters. Reject expansions performed inside quotes.
+      if (/["%\r\n]/.test(script)) return null
+      executable = 'cmd.exe'
+      args = ['/d', '/v:off', '/s', '/c', `""${script}" ${argument}"`]
+    }
+    const { stdout } = await execFileAsync(executable, args, {
+      ...options,
+      windowsVerbatimArguments: isWinCmd
+    })
+    return stdout.trim()
   } catch {
     return null
   }
+}
+
+async function probeLauncherVersion(launcherPath: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const version = await probeLauncher(launcherPath, '--version', env)
+  return version && /^\d+\.\d+\.\d+$/.test(version) ? version : null
 }
 
 function resolveLauncherPath(configuredPath: string): string | null {
@@ -282,7 +303,7 @@ async function readLauncherSetting(orca: OrcaWorkerApi): Promise<string> {
   }
 }
 
-async function inspectLauncher(configuredPath: string): Promise<DshLauncherStatus> {
+async function inspectLauncher(configuredPath: string, env: NodeJS.ProcessEnv): Promise<DshLauncherStatus> {
   const trimmed = configuredPath.trim()
   const detected = resolveLauncherPath(configuredPath)
   if (!detected) {
@@ -294,7 +315,7 @@ async function inspectLauncher(configuredPath: string): Promise<DshLauncherStatu
     }
   }
   const exists = existsSync(detected)
-  const version = exists ? await probeLauncherVersion(detected) : null
+  const version = exists ? await probeLauncherVersion(detected, env) : null
   return {
     configured: Boolean(trimmed || exists),
     exists,
@@ -353,7 +374,7 @@ async function collectStatus(orca: OrcaWorkerApi): Promise<DshBridgeStatus> {
     : patchMeta.defaultModel
 
   const [launcher, lastSmokeTest] = await Promise.all([
-    inspectLauncher(launcherSetting),
+    inspectLauncher(launcherSetting, launcherProbeEnv(dshHome, activeProfile)),
     readStoredSmokeTest(orca)
   ])
 
@@ -382,11 +403,9 @@ async function updateStatusBar(orca: OrcaWorkerApi, status: DshBridgeStatus): Pr
   if (!orca.host.has('statusBar.update')) return
   const ready = Boolean(status.activeProfile && status.launcher.version)
   const label = ready ? `DSH (${status.activeProfile})` : 'DSH (setup)'
-  const slotNames = { grok: 'Grok', kilo: 'Kilocode', goose: 'Goose' }
-  const slotName = slotNames[status.prefs.launchSlot]
   const tooltip = ready
-    ? `DSH ACP Bridge ready | slot: ${status.prefs.launchSlot} | profile: ${status.activeProfile} | model: ${status.defaultModel}`
-    : `Configure ${slotName} Custom Command to bin/orca-dsh-acp to enable DSH Native Chat`
+    ? `DSH ACP Bridge ready in Grok | profile: ${status.activeProfile} | model: ${status.defaultModel}`
+    : 'Configure Grok Custom Command to bin/orca-dsh-acp to enable DSH Native Chat'
   try {
     await orca.host.call('statusBar.update', {
       id: 'dsh-status',
@@ -408,11 +427,10 @@ async function launchDshChat(orca: OrcaWorkerApi, prompt?: string): Promise<DshL
     if (!ws?.workspaceId) {
       return { launched: false, error: 'Focus a workspace in Orca first, then launch DSH Native Chat.' }
     }
-    const prefs = readBridgePrefs(resolveBridgePrefsPath(resolveDshHomeDir()))
     const cleanPrompt = prompt?.trim()
     const launched = await orca.host.call('agent.launch', {
       workspaceId: ws.workspaceId,
-      agent: prefs.launchSlot,
+      agent: 'grok',
       ...(cleanPrompt ? { prompt: cleanPrompt } : {})
     })
     return { launched: true, terminalId: launched.terminalId }
@@ -438,10 +456,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const prefsPath = resolveBridgePrefsPath(resolveDshHomeDir())
     const current = readBridgePrefs(prefsPath)
     const next: DshBridgePrefs = {
-      launchSlot:
-        input && 'launchSlot' in input
-          ? normalizeLaunchSlot(input.launchSlot)
-          : current.launchSlot,
+      version: 1,
       visibleProviders:
         input && 'visibleProviders' in input
           ? normalizeVisibleProviders(input.visibleProviders)
@@ -460,26 +475,34 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('dsh.smokeTest', async () => {
     const status = await collectStatus(orca)
-    const ok = Boolean(status.activeProfile && status.launcher.version)
+    const dshInstallDir = findDshInstallDir()
+    const dshInstalled = Boolean(dshInstallDir)
+    const launcherPath = resolveLauncherPath(await readLauncherSetting(orca))
+    const env = launcherProbeEnv(resolveDshHomeDir(), status.activeProfile)
+    if (dshInstallDir) env.ORCA_DSH_INSTALL_DIR = dshInstallDir
+    const modelsOutput = launcherPath ? await probeLauncher(launcherPath, 'models', env) : null
+    const [header, ...rows] = modelsOutput?.split(/\r?\n/) ?? []
+    const modelsOk = header === 'Available models:'
+    const modelCount = modelsOk ? rows.filter((row) => /^[*-] \S+\/\S+(?: \(default\))?$/.test(row)).length : 0
+    const { version } = status.launcher
+    const ok = Boolean(status.activeProfile && dshInstalled && version && modelsOk && modelCount > 0)
+    let message = `ACP launcher v${version} ready. Grok model discovery returned ${modelCount} models.`
+    if (!status.activeProfile) message = 'No active DSH profile found. Check the DSH profile settings.'
+    else if (!dshInstalled) message = 'DeepSeek Harness installation not found.'
+    else if (!version) message = 'ACP launcher version probe failed. Check Launcher Path in plugin settings.'
+    else if (!modelsOk) message = 'ACP launcher models probe failed or returned an invalid model list.'
+    else if (modelCount === 0) message = 'ACP launcher returned an empty model list. Check provider visibility.'
     const result: DshSmokeTestResult = {
       ok,
       checkedAt: Date.now(),
-      version: status.launcher.version,
+      version,
       profile: status.activeProfile,
-      message: ok
-        ? `ACP launcher v${status.launcher.version} ready with DSH profile "${status.activeProfile}".`
-        : !status.activeProfile
-          ? 'No DSH profile found under ~/.dsh/profiles.'
-          : 'ACP launcher binary not found or --version probe failed. Set Launcher Path in plugin settings.'
+      dshInstalled,
+      modelCount,
+      message
     }
     try {
-      await orca.storage.set(LAST_SMOKE_KEY, {
-        ok: result.ok,
-        checkedAt: result.checkedAt,
-        version: result.version,
-        profile: result.profile,
-        message: result.message
-      })
+      await orca.storage.set(LAST_SMOKE_KEY, { ...result })
     } catch {
       // Ignore storage write error if storage is unavailable
     }
@@ -492,10 +515,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('launch-dsh-chat', async () => {
-    const slot = readBridgePrefs(resolveBridgePrefsPath(resolveDshHomeDir())).launchSlot
     const res = await launchDshChat(orca)
     return res.launched
-      ? `Launched DSH Native Chat (slot: ${slot}, pane: ${res.terminalId ?? 'opened'})`
+      ? `Launched DSH Native Chat in Grok (pane: ${res.terminalId ?? 'opened'})`
       : `Failed to launch DSH Native Chat: ${res.error ?? 'unknown error'}`
   })
 

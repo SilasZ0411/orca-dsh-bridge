@@ -26,7 +26,6 @@ import type {
   DshBridgeStatus,
   DshDefaultSelection,
   DshLaunchResult,
-  DshLaunchSlot,
   DshModelEntry,
   DshSavePrefsInput,
   DshSmokeTestResult
@@ -40,7 +39,6 @@ const selectedModelAtom = atom<string>('')
 const selectedEffortAtom = atom<string>('')
 const feedbackAtom = atom<{ tone: 'success' | 'danger' | 'neutral'; text: string } | null>(null)
 
-const SLOT_NAMES: Record<DshLaunchSlot, string> = { grok: 'Grok', kilo: 'Kilocode', goose: 'Goose' }
 
 const EFFORT_LABELS: Record<string, string> = {
   off: 'Off (关闭)',
@@ -367,21 +365,6 @@ export default function Panel() {
           />
         ) : (
           <Stack gap="sm">
-            <Select
-              label="原生对话槽位 (Orca Slot)"
-              value={status.prefs.launchSlot}
-              disabled={busy}
-              options={[
-                { value: 'grok', label: 'Grok（推荐：单槽位全能，原生下拉框可选全模型推理强度且支持编排指定 --model/--effort）' },
-                { value: 'kilo', label: 'Kilocode（兼容模式）' },
-                { value: 'goose', label: 'Goose（兼容模式）' }
-              ]}
-              onChange={(value) => {
-                if (value !== 'grok' && value !== 'kilo' && value !== 'goose') return
-                void savePrefs({ launchSlot: value }, `已将启动槽位切换为 ${SLOT_NAMES[value]}`)
-              }}
-            />
-
             <Row justify="between" align="center" wrap>
               <Text size="xs" muted>
                 当前原生菜单：{visibleLabels ? `仅显示 ${visibleLabels}` : '全部供应商'}
@@ -566,12 +549,11 @@ export default function Panel() {
       <Callout tone="accent" title="One-Time Orca Native Chat Binding" icon="settings">
         <Stack gap="xs">
           <Text size="xs">
-            {`Open Orca Settings → Agents → ${SLOT_NAMES[status.prefs.launchSlot]} → Custom Command and point it to:`}
+            Open Orca Settings → Agents → Grok → Custom Command and point it to:
           </Text>
           <Code block>{status.launcher.displayPath}</Code>
-          {status.prefs.launchSlot === 'grok' && (
-            <Text size="xs">Grok 绑定成功后，可以清除原先为 DSH 设置的 Goose 和 Kilocode Custom Command。</Text>
-          )}
+          <Code block>agent [--always-approve] stdio</Code>
+          <Text size="xs">Grok 绑定成功后，可以清除原先为 DSH 设置的 Goose 和 Kilocode Custom Command。</Text>
         </Stack>
       </Callout>
     </Stack>

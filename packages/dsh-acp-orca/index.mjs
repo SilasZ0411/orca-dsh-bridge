@@ -7,9 +7,10 @@ import { Readable, Writable } from 'node:stream';
 import { buildGrokModelStateFromCatalog, loadProfileModelCatalog } from './catalog.mjs';
 import { supportsAcpImagePrompts } from './content.mjs';
 import { loadDshDeps } from './dsh-deps.mjs';
+import { buildInitializeResult } from './initialize.mjs';
 import { AcpMcpConfigError } from './mcp.mjs';
 import { AcpModelConfigError, buildGrokModelState, shouldAutoApproveAcpPermission } from './model-control.mjs';
-import { isGrokDialect, readBridgePrefs, resolveBridgePrefsPath } from './prefs.mjs';
+import { readBridgePrefs, resolveBridgePrefsPath } from './prefs.mjs';
 import { createStartupReadyGate } from './readiness.mjs';
 import { OrcaAcpSession } from './session.mjs';
 
@@ -228,10 +229,7 @@ export function apply(ctx) {
   ctx.on('approval/request', (request, next) => {
     const record = ownedRecord(request.agent);
     if (record === undefined || request.callId === undefined) return next();
-    if (shouldAutoApproveAcpPermission(
-      record.currentAcpMode,
-      () => ctx.get('permissionPresets')?.current(record.agent.session),
-    )) {
+    if (shouldAutoApproveAcpPermission(record.currentAcpMode)) {
       return Promise.resolve('allowed-once');
     }
     const callId = request.callId;
@@ -336,24 +334,11 @@ export function apply(ctx) {
       assertOpen();
       const route = await resolvePreferredSelection(ctx, deps, signal);
       imagePromptEnabled = await supportsAcpImagePrompts(ctx, route.provider, route.model);
-      const modelState = isGrokDialect()
-        ? (await buildGrokModelState(ctx, route, signal)) ?? buildGrokModelStateFromCatalog(
-          loadProfileModelCatalog(),
-          route.provider && route.model ? `${route.provider}/${route.model}` : undefined,
-        )
-        : undefined;
-      return {
-        protocolVersion: PROTOCOL_VERSION,
-        agentInfo: { name: 'deepseek-harness-orca-acp', version: '0.1.0' },
-        agentCapabilities: {
-          loadSession: true,
-          mcpCapabilities: { http: true },
-          promptCapabilities: { image: imagePromptEnabled, audio: false, embeddedContext: false },
-          sessionCapabilities: { close: {}, list: {}, resume: {}, delete: {} },
-        },
-        authMethods: [],
-        ...(modelState ? { _meta: { modelState } } : {}),
-      };
+      const modelState = (await buildGrokModelState(ctx, route, signal)) ?? buildGrokModelStateFromCatalog(
+        loadProfileModelCatalog(),
+        route.provider && route.model ? `${route.provider}/${route.model}` : undefined,
+      );
+      return buildInitializeResult(PROTOCOL_VERSION, modelState, imagePromptEnabled);
     },
 
     async authenticate(signal) {

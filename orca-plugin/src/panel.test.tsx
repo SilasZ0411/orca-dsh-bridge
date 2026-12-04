@@ -44,7 +44,7 @@ const sampleStatus: DshBridgeStatus = {
     }
   ],
   prefs: {
-    launchSlot: 'grok',
+    version: 1,
     visibleProviders: null,
     defaultSelection: null
   },
@@ -59,7 +59,7 @@ const sampleStatus: DshBridgeStatus = {
   checkedAt: 1700000000000
 }
 
-test('renders slot + 2-level provider selector, saves prefs, and triggers launch + smoke test', async () => {
+test('renders Grok binding and 2-level provider selector, saves prefs, and triggers launch + smoke test', async () => {
   let launches = 0
   const savedCalls: DshSavePrefsInput[] = []
   let currentStatus: DshBridgeStatus = structuredClone(sampleStatus)
@@ -73,10 +73,7 @@ test('renders slot + 2-level provider selector, saves prefs, and triggers launch
         currentStatus = {
           ...currentStatus,
           prefs: {
-            launchSlot:
-              'launchSlot' in input && input.launchSlot
-                ? input.launchSlot
-                : currentStatus.prefs.launchSlot,
+            version: 1,
             visibleProviders:
               'visibleProviders' in input
                 ? (input.visibleProviders ?? null)
@@ -94,7 +91,9 @@ test('renders slot + 2-level provider selector, saves prefs, and triggers launch
         checkedAt: 1700000001000,
         version: '1.42.0',
         profile: 'desktop',
-        message: 'ACP launcher v1.42.0 ready.'
+        dshInstalled: true,
+        modelCount: 2,
+        message: 'ACP launcher v1.42.0 ready. Grok model discovery returned 2 models.'
       }),
       'dsh.launchChat': () => {
         launches += 1
@@ -105,22 +104,10 @@ test('renders slot + 2-level provider selector, saves prefs, and triggers launch
 
   const view = await mount(panel, { host })
   assert.equal(view.find({ role: 'status' })?.text, 'Ready')
-  const slotSelect = { label: '原生对话槽位 (Orca Slot)' }
-  assert.equal(view.valueOf(slotSelect), 'grok')
-  assert.deepEqual(view.find(slotSelect)?.props.options, [
-    { value: 'grok', label: 'Grok（推荐：单槽位全能，原生下拉框可选全模型推理强度且支持编排指定 --model/--effort）' },
-    { value: 'kilo', label: 'Kilocode（兼容模式）' },
-    { value: 'goose', label: 'Goose（兼容模式）' }
-  ])
+  assert.equal(view.find({ label: '原生对话槽位 (Orca Slot)' }), null)
   assert.ok(view.find({ text: 'Open Orca Settings → Agents → Grok → Custom Command and point it to:' }))
   assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'cpa')
   assert.equal(view.valueOf({ label: '模型 (Model)' }), 'kimi-k3')
-
-  for (const launchSlot of ['kilo', 'goose', 'grok']) {
-    await view.select(slotSelect, launchSlot)
-    assert.deepEqual(savedCalls.at(-1), { launchSlot })
-    assert.equal(view.valueOf(slotSelect), launchSlot)
-  }
 
   await view.select({ label: '供应商 (Provider)' }, 'deepseek-account')
   assert.equal(view.valueOf({ label: '供应商 (Provider)' }), 'deepseek-account')
@@ -145,6 +132,7 @@ test('renders slot + 2-level provider selector, saves prefs, and triggers launch
   assert.equal(launches, 1)
 
   await view.press({ text: 'Smoke Test' })
+  assert.ok(view.find({ text: 'ACP launcher v1.42.0 ready. Grok model discovery returned 2 models.' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

@@ -17,6 +17,7 @@ export interface DshModelEntry {
   defaultEffort?: string
   description?: string
   contextWindow?: number
+  supportsImages?: boolean
 }
 
 export interface DshProviderCatalogEntry {
@@ -27,8 +28,6 @@ export interface DshProviderCatalogEntry {
   models: DshModelEntry[]
 }
 
-export type DshLaunchSlot = 'grok' | 'kilo' | 'goose'
-
 export interface DshDefaultSelection {
   provider: string
   model: string
@@ -36,13 +35,12 @@ export interface DshDefaultSelection {
 }
 
 export interface DshBridgePrefs {
-  launchSlot: DshLaunchSlot
+  version: 1
   visibleProviders: string[] | null
   defaultSelection: DshDefaultSelection | null
 }
 
 export interface DshSavePrefsInput {
-  launchSlot?: DshLaunchSlot
   visibleProviders?: string[] | null
   defaultSelection?: DshDefaultSelection | null
 }
@@ -59,6 +57,8 @@ export interface DshSmokeTestResult {
   checkedAt: number
   version: string | null
   profile: string | null
+  modelCount?: number
+  dshInstalled?: boolean
   message: string
 }
 
