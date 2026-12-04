@@ -469,16 +469,35 @@ async function verifySessionLifecycle(client, { newSession, deleteSession }) {
   assert.equal(text1.match(/收到/g)?.length, 1, 'duplicate acknowledgment in streamed output');
   log(`PASS prompt#1 streaming (${msgChunks1.length} chunks) => ${JSON.stringify(text1)}`);
 
-  // 5. session/prompt triggering workspace tool call (kind + _meta['x.ai/tool'].name)
+  // 5. session/prompt exercising the PTC bindings through run_code
   client.drainNotifications();
   const prompt2 = await client.request('session/prompt', {
     sessionId: s1.sessionId,
-    prompt: [{ type: 'text', text: '请调用你的文件读取工具读取当前工作区根目录的 package.json 中的 name 字段，然后只回复该 name 值。' }],
+    prompt: [{
+      type: 'text',
+      text: [
+        '请用一次 run_code（PTC）执行以下代码，调用内置工具读取当前工作目录的 package.json。',
+        'const { cwd } = await tools.working_directory({});',
+        "return await tools.read({ file_path: cwd + '/package.json' });",
+        '如果任一工具失败，请报告错误并停止。不要使用 node:fs 或其他备用读取方式。成功时只回复文件的 name 字段值。',
+      ].join('\n'),
+    }],
   }, 90000);
   assert.equal(prompt2.stopReason, 'end_turn');
   const notifs2 = client.drainNotifications().map((n) => n.params?.update).filter(Boolean);
   const toolCalls = notifs2.filter((u) => u.sessionUpdate === 'tool_call');
   const toolUpdates = notifs2.filter((u) => u.sessionUpdate === 'tool_call_update');
+  const toolUpdateText = (u) => [
+    ...(u.content ?? [])
+      .filter((block) => block.type === 'content' && block.content?.type === 'text')
+      .map((block) => block.content.text),
+    u.rawOutput?.stdout ?? '',
+  ].join('\n');
+  assert.ok(!toolUpdates.some((u) => toolUpdateText(u).includes('This session cannot request approval')),
+    'prompt#2 PTC tool output contains "This session cannot request approval"');
+  const failedToolUpdates = toolUpdates.filter((u) => u.status === 'failed');
+  assert.equal(failedToolUpdates.length, 0,
+    `prompt#2 tool failures: ${failedToolUpdates.map((u) => toolUpdateText(u).slice(0, 500) || u.toolCallId).join('\n')}`);
   const text2 = notifs2
     .filter((u) => u.sessionUpdate === 'agent_message_chunk')
     .map((u) => u.content?.text ?? '')
@@ -488,6 +507,15 @@ async function verifySessionLifecycle(client, { newSession, deleteSession }) {
   assert.ok(toolCalls.some((tc) => tc.kind !== 'other'), `expected classified tool kind, got ${toolCalls.map((t) => t.kind)}`);
   assert.ok(toolCalls.some((call) => call.kind !== 'other' && toolUpdates.some((update) =>
     update.toolCallId === call.toolCallId && update.status === 'completed')), 'expected a classified tool call to complete');
+  const ptcCalls = toolCalls.filter((call) => call._meta?.['x.ai/tool']?.name === 'run_code');
+  assert.ok(ptcCalls.every((call) => !call.rawInput?.code?.includes('node:fs')),
+    'prompt#2 used node:fs in run_code');
+  assert.ok(ptcCalls.some((call) => {
+    const code = call.rawInput?.code ?? '';
+    return /\btools\.working_directory\s*\(/.test(code) && /\btools\.read\s*\(/.test(code) &&
+      toolUpdates.some((update) => update.toolCallId === call.toolCallId && update.status === 'completed' &&
+        toolUpdateText(update).includes('orca-dsh-bridge'));
+  }), 'expected run_code to complete both PTC bindings and return the package name');
   assert.ok(text2.includes('orca-dsh-bridge'), `expected reply to include orca-dsh-bridge, got ${JSON.stringify(text2)}`);
   log(`PASS prompt#2 tool call (${toolCalls.map((t) => `${t._meta['x.ai/tool'].name}:${t.kind}`).join(', ')}) => ${JSON.stringify(text2)}`);
 

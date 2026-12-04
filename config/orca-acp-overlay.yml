@@ -58,6 +58,15 @@
 - id: orca-agent-hooks
   disabled: true
 
+# Disable Together's host review hook, which denies PTC calls under approval=never.
+# Clear its row-level injection so permission can start with its built-in dependencies.
+- id: permission
+  inject: []
+- id: dsh-harness-together-permission-preset
+  disabled: true
+- id: dsh-harness-together
+  disabled: true
+
 # Mount enhanced ACP adapter for Orca Native Chat
 - insert:
     - id: orca-acp

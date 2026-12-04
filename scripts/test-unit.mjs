@@ -26,6 +26,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const projectRoot = resolve(__dirname, '..');
 
+function testOverlayDisablesConflictingBridges() {
+  const overlay = readFileSync(join(projectRoot, 'config', 'orca-acp-overlay.yml'), 'utf8');
+  const entries = overlay.split(/(?=^- )/m);
+  const mountIndex = entries.findIndex((entry) => /^- insert:\r?\n    - id: orca-acp$/m.test(entry));
+  assert.ok(mountIndex !== -1, 'orca-acp must be mounted under a top-level insert entry');
+  const beforeMount = entries.slice(0, mountIndex);
+  const disabledIds = beforeMount
+    .filter((entry) => /^  disabled: true[ \t]*(?:#.*)?$/m.test(entry))
+    .map((entry) => /^- id: (\S+)/.exec(entry)?.[1]);
+  for (const id of ['dsh-harness-together', 'dsh-harness-together-permission-preset', 'acp', 'orca-agent-hooks']) {
+    assert.ok(disabledIds.includes(id), `${id} must be disabled before mounting orca-acp`);
+  }
+  const permission = beforeMount.find((entry) => /^- id: permission$/m.test(entry));
+  assert.match(permission ?? '', /^  inject: \[\][ \t]*(?:#.*)?$/m,
+    'permission must clear its row-level injection before mounting orca-acp');
+}
+
 async function testLauncherVersion() {
   const version = execFileSync(process.execPath, [join(projectRoot, 'bin', 'orca-dsh-acp.mjs'), '--version'], {
     encoding: 'utf8',
@@ -582,7 +599,8 @@ function testGrokInitialPermissionModes() {
       const ctrl = new OrcaAcpModelControl({ get: () => presets }, {}, {}, (value) => value);
       assert.equal(preset, after);
       assert.equal(ctrl.currentAcpMode, mode);
-      assert.equal(shouldAutoApproveAcpPermission(ctrl.currentAcpMode), approvals);
+      assert.equal(shouldAutoApproveAcpPermission(ctrl.currentAcpMode), approvals,
+        `unexpected automatic approval policy for ${ctrl.currentAcpMode}`);
     }
   } finally {
     setTestEnv('ORCA_DSH_ALWAYS_APPROVE', previous);
@@ -993,6 +1011,7 @@ async function testFastInitRunnerFailure() {
 
 const tests = [
   ['launcher --version', testLauncherVersion],
+  ['ACP overlay disables conflicting bridges and clears the Together permission injection', testOverlayDisablesConflictingBridges],
   ['fast-init snapshot priorities, image support, and hidden defaults', testFastInitSnapshot],
   ['fast initialization exits on EOF and keeps discovery notifications local', testFastInitDiscovery],
   ['fast initialization handoff preserves pipelined FIFO and hides its internal reply', testFastInitHandshake],

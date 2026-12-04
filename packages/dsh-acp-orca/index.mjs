@@ -228,10 +228,11 @@ export function apply(ctx) {
 
   ctx.on('approval/request', (request, next) => {
     const record = ownedRecord(request.agent);
-    if (record === undefined || request.callId === undefined) return next();
+    if (record === undefined) return next();
     if (shouldAutoApproveAcpPermission(record.currentAcpMode)) {
       return Promise.resolve('allowed-once');
     }
+    if (request.callId === undefined) return next();
     const callId = request.callId;
     return record
       .drainUpdates()
